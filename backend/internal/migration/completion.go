@@ -3,6 +3,7 @@ package migration
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
@@ -31,6 +32,37 @@ func cloneProgress(progress engine.Progress) engine.Progress {
 		progress.LastReplicatedAt = &at
 	}
 	return progress
+}
+
+func (c Completion) observation() observation {
+	if err := c.validate(); err != nil {
+		return observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The saved migration result could not be read"}}
+	}
+	return observation{
+		status: engine.Status{Phase: c.Phase, Message: c.Message, Error: c.Error, Progress: cloneProgress(c.Progress)},
+		at:     c.CompletedAt,
+	}
+}
+
+// refresh is called with the record's lifecycle lock held. Only a successfully
+// persisted result may replace live status with completed history.
+func (s *Service) refresh(ctx context.Context, record Record) (Record, observation, error) {
+	if record.Completion != nil {
+		return record, record.Completion.observation(), nil
+	}
+	observed := s.observe(ctx, record)
+	if observed.status.Phase != engine.PhaseCompleted {
+		return record, observed, nil
+	}
+	saved, err := s.saveCompletion(ctx, record.ID, observed)
+	if err != nil {
+		if KindOf(err) == KindNotFound {
+			return record, observation{}, err
+		}
+		log.Printf("migration %s: save completion: %v", record.ID, err)
+		return record, observation{}, newError(KindUnavailable, "The completed migration result could not be saved; retry reading its status")
+	}
+	return saved, saved.Completion.observation(), nil
 }
 
 func (s *Service) saveCompletion(ctx context.Context, id string, observed observation) (Record, error) {

@@ -274,11 +274,26 @@ Conflict retries merge onto the latest record without replacing concurrent
 start/cutover timestamps, and never recreate a deleted migration. Records
 without this field remain compatible.
 
-Live progress is not persisted. The reconciler polls each worker every few
-seconds and caches the latest `engine.Status` in memory. After a restart the
-cache rebuilds within one poll. PCSM keeps its own durable checkpoints in the
-target cluster, so a worker restart resumes replication without the backend's
-help.
+Active progress is not persisted. The reconciler polls active workers every few
+seconds and caches the latest `engine.Status` in memory. Once it observes
+`completed`, it saves the final result before caching it as history. Detail
+reads and action responses can also capture completion. Completed list/detail
+views prefer the saved result over cached or live status, including after a
+backend restart or when the worker's engine is no longer enabled. Existing
+endpoint access checks still apply. Invalid saved results are shown as unknown
+without starting or querying the worker.
+
+A failed completion write is retried on a later observation; it is not cached
+as durable history. If a cutover command was already accepted, an observation
+save failure does not replay the command or report that it was rejected.
+The response explains that the command was accepted and the result needs to
+be refreshed.
+
+This persistence does not stop completed workers or release their destination:
+the user still deletes the previous migration before another can use that
+instance, and deletion retains the existing engine teardown/force behavior.
+PCSM keeps its own durable checkpoints in the target cluster, so a worker
+restart resumes replication without the backend's help.
 
 `migration.Store` is an interface, so a Migration CRD and controller can replace
 it later (for GitOps) without changing the domain service.
@@ -320,8 +335,11 @@ it later (for GitOps) without changing the domain service.
    Deployment is available and get the worker status. If the record was never
    started and the worker reports `idle`, call `Start(options)` and stamp
    `startedAt`. The migration therefore starts even when the browser is closed.
+   Persist an observed completed result; records with a saved result no longer
+   query or synchronize their worker for status.
 3. **Act** (`pause`/`resume`/`cutover`): check the caller's access, check the
-   action is allowed for the live phase, then call the controller.
+   action is allowed for the live phase, then call the controller. A saved
+   final result rejects these actions without contacting the worker.
 4. **Delete**: if the engine's controller is a `Teardowner` and the migration
    was started, call `Teardown` first (PostgreSQL: drop the subscription, the
    source slot and publication, and the heartbeat tables; MySQL: remove the

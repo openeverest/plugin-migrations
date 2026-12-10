@@ -52,7 +52,10 @@ Browser ─▶ OpenEverest proxy ─▶ plugin backend ─▶ OpenEverest API (y
    leave replication state behind (PostgreSQL) clean it up first.
 
 The backend has no database. Migration records are ConfigMaps, so migrations
-survive backend restarts and upgrades. Worker progress is checkpointed by the
+survive backend restarts and upgrades. Completed results are saved in those
+records and remain readable after a backend restart without querying the
+worker; active progress is refreshed from workers. Completed workers still
+run until the migration is deleted. Worker progress is checkpointed by the
 engine itself (PCSM stores checkpoints in the target cluster; PostgreSQL keeps
 the replication state in the target's subscription and the source's slot;
 MySQL and MariaDB keep it in the target's replication channel and GTID

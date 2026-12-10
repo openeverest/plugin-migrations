@@ -172,6 +172,20 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 	if status != http.StatusAccepted || view["phase"] != "completed" {
 		t.Fatalf("cutover = %d %v", status, view)
 	}
+	stored, err := kube.NewStore(clientset, namespace).Get(ctx, id)
+	if err != nil || stored.Completion == nil {
+		t.Fatalf("cutover result was not persisted: %+v, %v", stored, err)
+	}
+	// A new backend has no status cache; completed reads must not need PCSM.
+	pcsmHTTP.Close()
+	restarted := migration.NewService(registry, kube.NewStore(clientset, namespace), workloads, everestClient, kube.NewSecretReader(clientset))
+	mux = http.NewServeMux()
+	api.New(restarted, everestClient).RegisterRoutes(mux)
+	status, history := call(http.MethodGet, "/api/migrations/"+id, "")
+	if status != http.StatusOK || history["phase"] != "completed" || history["observedAt"] != view["observedAt"] {
+		t.Fatalf("completed history after restart = %d %v", status, history)
+	}
+	restarted.Reconcile(ctx)
 
 	status, list := call(http.MethodGet, "/api/migrations", "")
 	if migrations, _ := list["migrations"].([]any); status != http.StatusOK || len(migrations) != 1 {

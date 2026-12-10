@@ -39,6 +39,7 @@ type Service struct {
 
 	// createMu serializes creation so the one-migration-per-target check holds.
 	createMu sync.Mutex
+	locks    recordLocks
 	cacheMu  sync.RWMutex
 	cache    map[string]observation
 }
@@ -129,6 +130,11 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 	}
 
 	id := s.newID()
+	release, err := s.locks.acquire(ctx, id)
+	if err != nil {
+		return View{}, err
+	}
+	defer release()
 	prepared, err := registration.Engine.Prepare(engine.PrepareInput{
 		MigrationID: id, Source: sourceInfo, Target: targetInfo,
 		SourceConn: sourceConn, TargetConn: targetConn, Options: request.Options, Runner: registration.Runner,
@@ -371,8 +377,13 @@ func (s *Service) authorizeMutation(ctx context.Context, token string, record Re
 	return nil
 }
 
-// Get returns one migration with a live status.
+// Get returns live status, or the durable result of a completed migration.
 func (s *Service) Get(ctx context.Context, token, id string) (View, error) {
+	release, err := s.locks.acquire(ctx, id)
+	if err != nil {
+		return View{}, err
+	}
+	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, err
@@ -380,7 +391,10 @@ func (s *Service) Get(ctx context.Context, token, id string) (View, error) {
 	if err := s.authorizeView(record, func(ref everest.InstanceRef) error { return s.everest.CheckAccess(ctx, token, ref) }); err != nil {
 		return View{}, hideForbidden(err)
 	}
-	observed := s.observe(ctx, record)
+	record, observed, err := s.refresh(ctx, record)
+	if err != nil {
+		return View{}, err
+	}
 	s.storeObservation(id, observed)
 	return newView(record, observed), nil
 }
@@ -398,6 +412,11 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	if action == ActionDelete || !slices.Contains([]Action{ActionPause, ActionResume, ActionCutover}, action) {
 		return View{}, newError(KindInvalid, "unsupported action")
 	}
+	release, err := s.locks.acquire(ctx, id)
+	if err != nil {
+		return View{}, err
+	}
+	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, err
@@ -405,12 +424,18 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	if err := s.authorizeMutation(ctx, token, record); err != nil {
 		return View{}, hideForbidden(err)
 	}
+	if record.Completion != nil {
+		return View{}, newError(KindConflict, "cannot act on a migration with a saved final result")
+	}
 	registration, ok := s.registry.Lookup(record.Engine)
 	if !ok {
 		return View{}, newError(KindUnavailable, "the migration's engine is no longer enabled")
 	}
 
-	current := s.observe(ctx, record)
+	record, current, err := s.refresh(ctx, record)
+	if err != nil {
+		return View{}, err
+	}
 	if !slices.Contains(allowedActions(current), action) {
 		return View{}, newError(KindConflict, fmt.Sprintf("cannot %s a migration in phase %s", action, current.status.Phase))
 	}
@@ -439,7 +464,17 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 			log.Printf("migration %s: record cutover request: %v", id, err)
 		}
 	}
-	observed := s.observe(ctx, record)
+	refreshed, observed, err := s.refresh(ctx, record)
+	if err != nil {
+		// The worker already accepted the command; a later observation must not
+		// turn its persistence failure into a failed action or replay the RPC.
+		observed = observation{status: engine.Status{
+			Phase: engine.PhaseUnknown, Error: err.Error(),
+			Message: fmt.Sprintf("The %s request was accepted. Refresh the migration to read its final result.", action),
+		}, at: s.now().UTC()}
+	} else {
+		record = refreshed
+	}
 	s.storeObservation(id, observed)
 	return newView(record, observed), nil
 }
@@ -448,6 +483,11 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 // stays. Engines that leave state on the source or target (Teardowner) clean
 // it up first; force skips that step, e.g. when the source no longer exists.
 func (s *Service) Delete(ctx context.Context, token, id string, force bool) error {
+	release, err := s.locks.acquire(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return err
@@ -529,6 +569,9 @@ func (s *Service) storeObservation(id string, observed observation) {
 }
 
 func (s *Service) cachedObservation(record Record) observation {
+	if record.Completion != nil {
+		return record.Completion.observation()
+	}
 	s.cacheMu.RLock()
 	observed, ok := s.cache[record.ID]
 	s.cacheMu.RUnlock()

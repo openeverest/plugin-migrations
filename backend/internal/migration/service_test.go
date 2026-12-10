@@ -107,6 +107,7 @@ type fakeWorkloads struct {
 	state      WorkerState
 	applyErr   error
 	targetBusy bool
+	syncCalls  int
 }
 
 func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.WorkerSpec) error {
@@ -116,7 +117,10 @@ func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.Wo
 	f.applied[record.ID] = worker
 	return nil
 }
-func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) { return f.state, nil }
+func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) {
+	f.syncCalls++
+	return f.state, nil
+}
 func (f *fakeWorkloads) BaseURL(id string, port int32) string {
 	return fmt.Sprintf("http://%s:%d", id, port)
 }
@@ -187,10 +191,11 @@ func (f *fakeEverest) CheckAccess(_ context.Context, _ string, ref everest.Insta
 }
 
 type fakeController struct {
-	mu      sync.Mutex
-	status  engine.Status
-	err     error
-	actions []string
+	mu          sync.Mutex
+	status      engine.Status
+	err         error
+	actions     []string
+	statusCalls int
 }
 
 func (c *fakeController) record(action string) error {
@@ -205,6 +210,7 @@ func (c *fakeController) Start(_ context.Context, options json.RawMessage) error
 func (c *fakeController) Status(context.Context) (engine.Status, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.statusCalls++
 	return c.status, nil
 }
 func (c *fakeController) Pause(context.Context) error   { return c.record("pause") }
@@ -224,7 +230,7 @@ func (c *teardownController) Teardown(context.Context) error {
 }
 
 type fakeEngine struct {
-	controller *fakeController
+	controller engine.Controller
 	prepareErr error
 	// needsStorage makes the engine require a backup storage.
 	needsStorage bool

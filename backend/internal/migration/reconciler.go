@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"time"
+
+	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 )
 
 // Reconcile performs one pass: refresh every worker's cached status and start
@@ -21,14 +23,7 @@ func (s *Service) Reconcile(ctx context.Context) {
 			return
 		}
 		live[record.ID] = struct{}{}
-		observed := s.observe(ctx, record)
-		if record.StartedAt == nil && observed.status.Idle {
-			if started, ok := s.start(ctx, record); ok {
-				record = started
-				observed = s.observe(ctx, record)
-			}
-		}
-		s.storeObservation(record.ID, observed)
+		s.reconcileRecord(ctx, record.ID)
 	}
 
 	s.cacheMu.Lock()
@@ -38,6 +33,31 @@ func (s *Service) Reconcile(ctx context.Context) {
 		}
 	}
 	s.cacheMu.Unlock()
+}
+
+func (s *Service) reconcileRecord(ctx context.Context, id string) {
+	release, err := s.locks.acquire(ctx, id)
+	if err != nil {
+		return
+	}
+	defer release()
+	record, err := s.store.Get(ctx, id)
+	if err != nil {
+		if KindOf(err) != KindNotFound {
+			log.Printf("migration %s: read record: %v", id, err)
+		}
+		return
+	}
+	record, observed, err := s.refresh(ctx, record)
+	if err == nil && record.StartedAt == nil && observed.status.Idle {
+		if started, ok := s.start(ctx, record); ok {
+			record, observed, err = s.refresh(ctx, started)
+		}
+	}
+	if err != nil {
+		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
+	}
+	s.storeObservation(id, observed)
 }
 
 func (s *Service) start(ctx context.Context, record Record) (Record, bool) {

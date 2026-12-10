@@ -52,6 +52,7 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	if err != nil || view.Phase != engine.PhaseCompleted || view.Message != saved.Completion.Message ||
 		view.Error != saved.Completion.Error || !reflect.DeepEqual(view.Progress, saved.Completion.Progress) ||
 		view.ObservedAt == nil || !view.ObservedAt.Equal(saved.Completion.CompletedAt) ||
+		view.CompletedAt == nil || !view.CompletedAt.Equal(saved.Completion.CompletedAt) ||
 		!reflect.DeepEqual(view.AllowedActions, []Action{ActionDelete}) {
 		t.Fatalf("restarted view = %+v, %v", view, err)
 	}
@@ -185,6 +186,7 @@ func TestNoncompletedMigrationsKeepLiveStatus(t *testing.T) {
 			view, err := h.service.Get(ctx, "jwt", "mig-1")
 			after, _ := h.store.Get(ctx, "mig-1")
 			if err != nil || view.Phase != phase || view.Message != "live status" ||
+				view.CompletedAt != nil ||
 				after.Completion != nil || after.ResourceVersion != before.ResourceVersion {
 				t.Fatalf("active behavior changed: %+v, %+v, %v", view, after, err)
 			}
@@ -204,7 +206,7 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err := h.service.Get(ctx, "jwt", "mig-1")
-	if err != nil || view.Phase != engine.PhaseUnknown || view.Error == "" {
+	if err != nil || view.Phase != engine.PhaseUnknown || view.Error == "" || view.CompletedAt != nil {
 		t.Fatalf("invalid snapshot trusted: %+v, %v", view, err)
 	}
 	list, err := h.service.List(ctx, "jwt")

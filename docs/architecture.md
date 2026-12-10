@@ -489,7 +489,12 @@ cleanup; the UI offers it as **Delete anyway** after a failed delete.
 Phases: `provisioning`, `starting`, `full-load`, `catching-up`, `replicating`,
 `paused`, `finalizing`, `completed`, `failed`, `unknown`.
 `startedAt`, `observedAt` and `progress.lastReplicatedAt` may be omitted when
-unknown. `source.display` is set only for external sources. Migrations of
+unknown. A saved completed result also exposes `completedAt`: the backend's
+first recorded completion observation, not the database's exact cutover time.
+For this result, `observedAt` stays at the saved observation rather than the
+time of each history read. Older records can omit `completedAt`. The details
+view shows it as **Completion recorded** when present.
+`source.display` is set only for external sources. Migrations of
 engines that use a backup storage include `"backupStorage": { "namespace",
 "name" }`.
 

@@ -54,6 +54,7 @@ export interface Migration {
   backupStorage?: BackupStorageRef;
   createdAt: string;
   startedAt?: string;
+  completedAt?: string;
   phase: MigrationPhase;
   message: string;
   error: string;

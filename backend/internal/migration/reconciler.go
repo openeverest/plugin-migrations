@@ -8,9 +8,9 @@ import (
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 )
 
-// Reconcile performs one pass: refresh every worker's cached status and start
-// migrations whose worker is up but idle, so a migration starts even when no
-// browser is open. It needs no user token: it only talks to workers.
+// Reconcile refreshes active migrations, saves completed results and starts
+// idle workers, so a migration starts even when no browser is open. It needs
+// no user token: it only talks to workers and the record store.
 func (s *Service) Reconcile(ctx context.Context) {
 	records, err := s.store.List(ctx)
 	if err != nil {

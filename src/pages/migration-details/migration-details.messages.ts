@@ -32,6 +32,7 @@ export const Messages = {
     lag: 'Replication lag',
     eventsApplied: 'Events applied',
     lastReplicatedAt: 'Last replicated',
+    completedAt: 'Completion recorded',
     readyForCutover: 'Ready for cutover',
     notApplicable: '—',
   },

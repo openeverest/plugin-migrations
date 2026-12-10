@@ -129,6 +129,9 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 		t.Fatalf("create = %d %v", status, created)
 	}
 	id, _ := created["id"].(string)
+	if _, exists := created["completedAt"]; exists {
+		t.Fatal("new migration has a completion timestamp")
+	}
 	if source, _ := created["source"].(map[string]any); source["display"] != "db1:27017,db2:27017" {
 		t.Fatalf("source view = %v", created["source"])
 	}
@@ -172,6 +175,9 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 	if status != http.StatusAccepted || view["phase"] != "completed" {
 		t.Fatalf("cutover = %d %v", status, view)
 	}
+	if completedAt, ok := view["completedAt"].(string); !ok || completedAt == "" {
+		t.Fatalf("completed response has no timestamp: %v", view)
+	}
 	stored, err := kube.NewStore(clientset, namespace).Get(ctx, id)
 	if err != nil || stored.Completion == nil {
 		t.Fatalf("cutover result was not persisted: %+v, %v", stored, err)
@@ -182,7 +188,8 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 	mux = http.NewServeMux()
 	api.New(restarted, everestClient).RegisterRoutes(mux)
 	status, history := call(http.MethodGet, "/api/migrations/"+id, "")
-	if status != http.StatusOK || history["phase"] != "completed" || history["observedAt"] != view["observedAt"] {
+	if status != http.StatusOK || history["phase"] != "completed" || history["observedAt"] != view["observedAt"] ||
+		history["completedAt"] != view["completedAt"] {
 		t.Fatalf("completed history after restart = %d %v", status, history)
 	}
 	restarted.Reconcile(ctx)

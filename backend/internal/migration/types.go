@@ -158,6 +158,7 @@ type View struct {
 	BackupStorage  *BackupStorageRef `json:"backupStorage,omitempty"`
 	CreatedAt      time.Time         `json:"createdAt"`
 	StartedAt      *time.Time        `json:"startedAt,omitempty"`
+	CompletedAt    *time.Time        `json:"completedAt,omitempty"`
 	Phase          engine.Phase      `json:"phase"`
 	Message        string            `json:"message"`
 	Error          string            `json:"error"`
@@ -194,6 +195,10 @@ func newView(record Record, observed observation) View {
 	if !observed.at.IsZero() {
 		at := observed.at
 		view.ObservedAt = &at
+	}
+	if record.Completion != nil && record.Completion.validate() == nil {
+		at := record.Completion.CompletedAt
+		view.CompletedAt = &at
 	}
 	return view
 }

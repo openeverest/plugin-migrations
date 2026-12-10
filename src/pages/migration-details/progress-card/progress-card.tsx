@@ -48,6 +48,9 @@ export const ProgressCard = ({ migration }: ProgressCardProps) => {
             },
             { label: Messages.progress.eventsApplied, value: formatCount(progress.eventsApplied) },
             { label: Messages.progress.lastReplicatedAt, value: formatDateTime(progress.lastReplicatedAt) },
+            ...(migration.phase === 'completed' && migration.completedAt
+              ? [{ label: Messages.progress.completedAt, value: formatDateTime(migration.completedAt) }]
+              : []),
           ]}
         />
       </CardContent>

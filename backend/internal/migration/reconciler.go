@@ -36,11 +36,6 @@ func (s *Service) Reconcile(ctx context.Context) {
 }
 
 func (s *Service) reconcileRecord(ctx context.Context, id string) {
-	release, err := s.locks.acquire(ctx, id)
-	if err != nil {
-		return
-	}
-	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		if KindOf(err) != KindNotFound {

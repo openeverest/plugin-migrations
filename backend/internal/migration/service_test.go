@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,7 +108,7 @@ type fakeWorkloads struct {
 	state      WorkerState
 	applyErr   error
 	targetBusy bool
-	syncCalls  int
+	syncCalls  atomic.Int32
 }
 
 func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.WorkerSpec) error {
@@ -118,7 +119,7 @@ func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.Wo
 	return nil
 }
 func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) {
-	f.syncCalls++
+	f.syncCalls.Add(1)
 	return f.state, nil
 }
 func (f *fakeWorkloads) BaseURL(id string, port int32) string {
@@ -129,6 +130,7 @@ func (f *fakeWorkloads) TargetHasWorkers(context.Context, everest.InstanceRef) (
 }
 
 type fakeEverest struct {
+	mu          sync.Mutex
 	connections map[string]everest.ConnectionDetails
 	// denied instances fail both access checks and connection reads.
 	denied   map[string]error
@@ -137,6 +139,8 @@ type fakeEverest struct {
 }
 
 func (f *fakeEverest) GetBackupStorage(_ context.Context, _ string, ref everest.BackupStorageRef) (everest.BackupStorageSpec, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "storage:"+ref.Namespace+"/"+ref.Name)
 	if err := f.denied["storage:"+ref.Namespace+"/"+ref.Name]; err != nil {
 		return everest.BackupStorageSpec{}, err
@@ -165,6 +169,8 @@ func (f *fakeSecrets) ReadSecret(_ context.Context, namespace, name string) (map
 func refKey(ref everest.InstanceRef) string { return ref.Namespace + "/" + ref.Name }
 
 func (f *fakeEverest) GetConnection(_ context.Context, token string, ref everest.InstanceRef) (everest.ConnectionDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "connection:"+refKey(ref))
 	if token == "" {
 		return everest.ConnectionDetails{}, everest.ErrUnauthorized
@@ -180,6 +186,8 @@ func (f *fakeEverest) GetConnection(_ context.Context, token string, ref everest
 }
 
 func (f *fakeEverest) CheckAccess(_ context.Context, _ string, ref everest.InstanceRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "access:"+refKey(ref))
 	if err := f.denied[refKey(ref)]; err != nil {
 		return err

@@ -37,7 +37,7 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	if err != nil || saved.Completion == nil {
 		t.Fatalf("completion not captured: %+v, %v", saved, err)
 	}
-	statusCalls, syncCalls := h.controller.statusCalls, h.workloads.syncCalls
+	statusCalls, syncCalls := h.controller.statusCalls, h.workloads.syncCalls.Load()
 	h.controller.err = errors.New("worker unavailable")
 	h.workloads.state = WorkerState{Failed: true, Message: "worker unavailable"}
 	disabled, err := engine.NewRegistry(engine.Registration{
@@ -65,7 +65,7 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	if _, err := restarted.Act(ctx, "jwt", "mig-1", ActionResume); KindOf(err) != KindConflict {
 		t.Fatalf("completed action = %v", err)
 	}
-	if h.controller.statusCalls != statusCalls || h.workloads.syncCalls != syncCalls {
+	if h.controller.statusCalls != statusCalls || h.workloads.syncCalls.Load() != syncCalls {
 		t.Fatal("completed history contacted its worker")
 	}
 	*view.Progress.LastReplicatedAt = view.ObservedAt.Add(time.Hour)
@@ -102,7 +102,7 @@ func TestGetCapturesCompletionAndSkipsLaterWorkerCalls(t *testing.T) {
 	}
 	h.controller.err = errors.New("worker disappeared")
 	again, err := h.service.Get(ctx, "jwt", "mig-1")
-	if err != nil || !reflect.DeepEqual(again, first) || h.controller.statusCalls != 1 || h.workloads.syncCalls != 1 {
+	if err != nil || !reflect.DeepEqual(again, first) || h.controller.statusCalls != 1 || h.workloads.syncCalls.Load() != 1 {
 		t.Fatalf("history still depends on worker: %+v, %v", again, err)
 	}
 }
@@ -214,7 +214,7 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 		t.Fatalf("invalid result hidden: %+v, %v", list, err)
 	}
 	h.service.Reconcile(ctx)
-	if h.controller.statusCalls != 0 || h.workloads.syncCalls != 0 {
+	if h.controller.statusCalls != 0 || h.workloads.syncCalls.Load() != 0 {
 		t.Fatal("invalid snapshot triggered live worker operations")
 	}
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); KindOf(err) != KindConflict {
@@ -239,80 +239,111 @@ func TestCompletedRecordDeletionStillCleansRunningWorker(t *testing.T) {
 	}
 }
 
-func TestConcurrentRefreshCapturesOnceAndAllowsCanceledWaiter(t *testing.T) {
+func newConcurrentHistoryHarness(t *testing.T) *harness {
+	t.Helper()
 	h := newHarness(t)
-	ctx := context.Background()
-	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+	if _, err := h.service.Create(context.Background(), "jwt", externalRequest()); err != nil {
 		t.Fatal(err)
 	}
+	h.service.now = time.Now
+	return h
+}
+
+func TestConcurrentCompletedReadsKeepFirstResult(t *testing.T) {
+	h := newConcurrentHistoryHarness(t)
+	h.controller.status = completedObservation().status
+	ctx := context.Background()
+	start := make(chan struct{})
+	type result struct {
+		view View
+		err  error
+	}
+	results := make(chan result, 16)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			view, err := h.service.Get(ctx, "jwt", "mig-1")
+			results <- result{view, err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	stored, err := h.store.Get(ctx, "mig-1")
+	if err != nil || stored.Completion == nil {
+		t.Fatalf("no durable result: %+v, %v", stored, err)
+	}
+	for result := range results {
+		if result.err != nil || result.view.Phase != engine.PhaseCompleted ||
+			result.view.CompletedAt == nil || !result.view.CompletedAt.Equal(stored.Completion.CompletedAt) ||
+			!reflect.DeepEqual(result.view.Progress, stored.Completion.Progress) {
+			t.Fatalf("concurrent read disagrees with saved result: %+v, %v", result.view, result.err)
+		}
+	}
+}
+
+func TestLateObservationDoesNotReplaceCompletedHistory(t *testing.T) {
+	h := newConcurrentHistoryHarness(t)
+	ctx := context.Background()
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	h.engine.controller = statusInterceptController{Controller: h.controller, status: func(context.Context) (engine.Status, error) {
 		if calls.Add(1) == 1 {
 			close(entered)
+			<-release
+			return engine.Status{Phase: engine.PhaseReplicating}, nil
 		}
+		return completedObservation().status, nil
+	}}
+	oldDone := make(chan error, 1)
+	go func() { _, err := h.service.Get(ctx, "jwt", "mig-1"); oldDone <- err }()
+	<-entered
+	final, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || final.Phase != engine.PhaseCompleted {
+		close(release)
+		t.Fatalf("completion capture = %+v, %v", final, err)
+	}
+	close(release)
+	if err := <-oldDone; err != nil {
+		t.Fatal(err)
+	}
+	list, err := h.service.List(ctx, "jwt")
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0], final) {
+		t.Fatalf("late observation replaced saved history: %+v, %v", list, err)
+	}
+	again, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || !reflect.DeepEqual(again, final) || calls.Load() != 2 {
+		t.Fatalf("fresh history read consulted worker: %+v, %v, calls=%d", again, err, calls.Load())
+	}
+}
+
+func TestDeleteDuringCompletionDoesNotRecreateMigration(t *testing.T) {
+	h := newConcurrentHistoryHarness(t)
+	ctx := context.Background()
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.engine.controller = statusInterceptController{Controller: h.controller, status: func(context.Context) (engine.Status, error) {
+		close(entered)
 		<-release
 		return completedObservation().status, nil
 	}}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() { defer wg.Done(); h.service.Reconcile(ctx) }()
+	readDone := make(chan error, 1)
+	go func() { _, err := h.service.Get(ctx, "jwt", "mig-1"); readDone <- err }()
 	<-entered
-	waiting, cancel := context.WithCancel(ctx)
-	getDone := make(chan error, 1)
-	go func() { _, err := h.service.Get(waiting, "jwt", "mig-1"); getDone <- err }()
-	cancel()
-	if err := <-getDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("waiting request could not be canceled: %v", err)
-	}
-	for range 2 {
-		wg.Add(1)
-		go func() { defer wg.Done(); h.service.Reconcile(ctx) }()
+	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil {
+		close(release)
+		t.Fatal(err)
 	}
 	close(release)
-	wg.Wait()
-	if calls.Load() != 1 {
-		t.Fatalf("completed worker was observed %d times", calls.Load())
+	if err := <-readDone; KindOf(err) != KindNotFound {
+		t.Fatalf("late capture after deletion: %v", err)
 	}
-	view, err := h.service.Get(ctx, "jwt", "mig-1")
-	if err != nil || view.Phase != engine.PhaseCompleted {
-		t.Fatalf("concurrent refresh lost result: %+v, %v", view, err)
+	if record, err := h.store.Get(ctx, "mig-1"); KindOf(err) != KindNotFound {
+		t.Fatalf("deleted record recreated: %+v, %v", record, err)
 	}
-}
-
-type blockingApplyWorkloads struct {
-	*fakeWorkloads
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (w blockingApplyWorkloads) Apply(ctx context.Context, record Record, spec engine.WorkerSpec) error {
-	close(w.entered)
-	<-w.release
-	return w.fakeWorkloads.Apply(ctx, record, spec)
-}
-
-func TestGetCannotObservePartiallyProvisionedMigration(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	entered, release := make(chan struct{}), make(chan struct{})
-	h.service.workloads = blockingApplyWorkloads{h.workloads, entered, release}
-	created := make(chan error, 1)
-	go func() { _, err := h.service.Create(ctx, "jwt", externalRequest()); created <- err }()
-	<-entered
-	waiting, cancel := context.WithCancel(ctx)
-	read := make(chan error, 1)
-	go func() { _, err := h.service.Get(waiting, "jwt", "mig-1"); read <- err }()
-	cancel()
-	err := <-read
-	close(release)
-	if createErr := <-created; createErr != nil {
-		t.Fatal(createErr)
-	}
-	if !errors.Is(err, context.Canceled) || h.workloads.syncCalls != 0 {
-		t.Fatalf("partially provisioned worker observed: %v, %d Sync calls", err, h.workloads.syncCalls)
-	}
-	if _, err := h.service.Get(ctx, "jwt", "mig-1"); err != nil {
-		t.Fatalf("read after provisioning failed: %v", err)
+	if list, err := h.service.List(ctx, "jwt"); err != nil || len(list) != 0 {
+		t.Fatalf("deleted history visible: %+v, %v", list, err)
 	}
 }

@@ -39,7 +39,6 @@ type Service struct {
 
 	// createMu serializes creation so the one-migration-per-target check holds.
 	createMu sync.Mutex
-	locks    recordLocks
 	cacheMu  sync.RWMutex
 	cache    map[string]observation
 }
@@ -130,11 +129,6 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 	}
 
 	id := s.newID()
-	release, err := s.locks.acquire(ctx, id)
-	if err != nil {
-		return View{}, err
-	}
-	defer release()
 	prepared, err := registration.Engine.Prepare(engine.PrepareInput{
 		MigrationID: id, Source: sourceInfo, Target: targetInfo,
 		SourceConn: sourceConn, TargetConn: targetConn, Options: request.Options, Runner: registration.Runner,
@@ -379,11 +373,6 @@ func (s *Service) authorizeMutation(ctx context.Context, token string, record Re
 
 // Get returns live status, or the durable result of a completed migration.
 func (s *Service) Get(ctx context.Context, token, id string) (View, error) {
-	release, err := s.locks.acquire(ctx, id)
-	if err != nil {
-		return View{}, err
-	}
-	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, err
@@ -412,11 +401,6 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	if action == ActionDelete || !slices.Contains([]Action{ActionPause, ActionResume, ActionCutover}, action) {
 		return View{}, newError(KindInvalid, "unsupported action")
 	}
-	release, err := s.locks.acquire(ctx, id)
-	if err != nil {
-		return View{}, err
-	}
-	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return View{}, err
@@ -483,11 +467,6 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 // stays. Engines that leave state on the source or target (Teardowner) clean
 // it up first; force skips that step, e.g. when the source no longer exists.
 func (s *Service) Delete(ctx context.Context, token, id string, force bool) error {
-	release, err := s.locks.acquire(ctx, id)
-	if err != nil {
-		return err
-	}
-	defer release()
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
 		return err

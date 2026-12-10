@@ -44,8 +44,8 @@ func (c Completion) observation() observation {
 	}
 }
 
-// refresh is called with the record's lifecycle lock held. Only a successfully
-// persisted result may replace live status with completed history.
+// Only a successfully persisted result may replace live status with completed
+// history; concurrent observations adopt the first saved result.
 func (s *Service) refresh(ctx context.Context, record Record) (Record, observation, error) {
 	if record.Completion != nil {
 		return record, record.Completion.observation(), nil

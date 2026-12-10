@@ -56,6 +56,7 @@ type Record struct {
 	CreatedAt          time.Time       `json:"createdAt"`
 	StartedAt          *time.Time      `json:"startedAt,omitempty"`
 	CutoverRequestedAt *time.Time      `json:"cutoverRequestedAt,omitempty"`
+	Completion         *Completion     `json:"completion,omitempty"`
 	// BackupStorage is the staging storage of engines that require one.
 	BackupStorage *BackupStorageRef `json:"backupStorage,omitempty"`
 	// ResourceVersion enables optimistic concurrency; it is not serialized.

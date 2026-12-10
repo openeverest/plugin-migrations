@@ -3,6 +3,8 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +20,47 @@ import (
 )
 
 const testNamespace = "everest-system"
+
+func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
+	ctx := context.Background()
+	client := kubetest.NewVersionedClient()
+	store := NewStore(client, testNamespace)
+	record, err := store.Create(ctx, testRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	configMap, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil || strings.Contains(configMap.Data[recordKey], `"completion"`) {
+		t.Fatalf("legacy record gained a completion field: %+v, %v", configMap, err)
+	}
+	legacy, err := store.Get(ctx, record.ID)
+	if err != nil || legacy.Completion != nil {
+		t.Fatalf("legacy read = %+v, %v", legacy, err)
+	}
+	last := record.CreatedAt.Add(time.Minute)
+	record.Completion = &migration.Completion{
+		Phase: engine.PhaseCompleted, Message: "Completed with notes", Error: "a retained warning",
+		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 7, LagSeconds: 3, LastReplicatedAt: &last},
+		CompletedAt: last.Add(time.Second),
+	}
+	if _, err := store.Update(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewStore(client, testNamespace)
+	got, err := restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(got.Completion, record.Completion) {
+		t.Fatalf("persisted completion = %+v, %v", got.Completion, err)
+	}
+	records, err := restarted.List(ctx)
+	if err != nil || len(records) != 1 || !reflect.DeepEqual(records[0].Completion, record.Completion) {
+		t.Fatalf("list = %+v, %v", records, err)
+	}
+	*got.Completion.Progress.LastReplicatedAt = last.Add(time.Hour)
+	again, err := restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(again.Completion, record.Completion) {
+		t.Fatalf("read mutation leaked into storage: %+v, %v", again.Completion, err)
+	}
+}
 
 func testRecord() migration.Record {
 	return migration.Record{

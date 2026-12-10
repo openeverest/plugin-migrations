@@ -25,6 +25,28 @@ type memoryStore struct {
 
 func newMemoryStore() *memoryStore { return &memoryStore{records: map[string]Record{}} }
 
+func cloneRecord(record Record) Record {
+	record.Options = slices.Clone(record.Options)
+	if record.StartedAt != nil {
+		at := *record.StartedAt
+		record.StartedAt = &at
+	}
+	if record.CutoverRequestedAt != nil {
+		at := *record.CutoverRequestedAt
+		record.CutoverRequestedAt = &at
+	}
+	if record.BackupStorage != nil {
+		storage := *record.BackupStorage
+		record.BackupStorage = &storage
+	}
+	if record.Completion != nil {
+		completion := *record.Completion
+		completion.Progress = cloneProgress(completion.Progress)
+		record.Completion = &completion
+	}
+	return record
+}
+
 func (m *memoryStore) Create(_ context.Context, record Record) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -33,8 +55,8 @@ func (m *memoryStore) Create(_ context.Context, record Record) (Record, error) {
 	}
 	m.version++
 	record.ResourceVersion = fmt.Sprint(m.version)
-	m.records[record.ID] = record
-	return record, nil
+	m.records[record.ID] = cloneRecord(record)
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) Get(_ context.Context, id string) (Record, error) {
@@ -44,7 +66,7 @@ func (m *memoryStore) Get(_ context.Context, id string) (Record, error) {
 	if !ok {
 		return Record{}, newError(KindNotFound, "migration not found")
 	}
-	return record, nil
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) List(context.Context) ([]Record, error) {
@@ -52,7 +74,7 @@ func (m *memoryStore) List(context.Context) ([]Record, error) {
 	defer m.mu.Unlock()
 	records := make([]Record, 0, len(m.records))
 	for _, record := range m.records {
-		records = append(records, record)
+		records = append(records, cloneRecord(record))
 	}
 	return records, nil
 }
@@ -60,13 +82,17 @@ func (m *memoryStore) List(context.Context) ([]Record, error) {
 func (m *memoryStore) Update(_ context.Context, record Record) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.records[record.ID].ResourceVersion != record.ResourceVersion {
+	current, exists := m.records[record.ID]
+	if !exists {
+		return Record{}, newError(KindNotFound, "migration not found")
+	}
+	if current.ResourceVersion != record.ResourceVersion {
 		return Record{}, newError(KindConflict, "stale")
 	}
 	m.version++
 	record.ResourceVersion = fmt.Sprint(m.version)
-	m.records[record.ID] = record
-	return record, nil
+	m.records[record.ID] = cloneRecord(record)
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) Delete(_ context.Context, id string) error {

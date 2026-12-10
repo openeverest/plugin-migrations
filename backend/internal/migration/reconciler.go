@@ -53,8 +53,13 @@ func (s *Service) start(ctx context.Context, record Record) (Record, bool) {
 		return record, false
 	}
 	now := s.now().UTC()
-	record.StartedAt = &now
-	updated, err := s.store.Update(ctx, record)
+	updated, err := s.updateRecord(ctx, record.ID, func(current *Record) bool {
+		if current.StartedAt != nil {
+			return false
+		}
+		current.StartedAt = &now
+		return true
+	})
 	if err != nil {
 		// The engine treats a repeated start as success, so the next pass retries safely.
 		log.Printf("migration %s: record start: %v", record.ID, err)

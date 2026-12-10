@@ -430,8 +430,10 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	}
 	if action == ActionCutover {
 		now := s.now().UTC()
-		record.CutoverRequestedAt = &now
-		if updated, err := s.store.Update(ctx, record); err == nil {
+		if updated, err := s.updateRecord(ctx, id, func(current *Record) bool {
+			current.CutoverRequestedAt = &now
+			return true
+		}); err == nil {
 			record = updated
 		} else {
 			log.Printf("migration %s: record cutover request: %v", id, err)

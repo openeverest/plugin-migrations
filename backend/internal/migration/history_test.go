@@ -107,6 +107,38 @@ func TestGetCapturesCompletionAndSkipsLaterWorkerCalls(t *testing.T) {
 	}
 }
 
+func TestCompletionTimestampRecordsWhenWorkerReportsCompletion(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	pollStartedAt := h.service.now()
+	statusReceivedAt := pollStartedAt.Add(4 * time.Second)
+	now := pollStartedAt
+	h.service.now = func() time.Time { return now }
+	h.engine.controller = statusInterceptController{Controller: h.controller, status: func(context.Context) (engine.Status, error) {
+		now = statusReceivedAt
+		return completedObservation().status, nil
+	}}
+
+	view, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Completion == nil || !record.Completion.CompletedAt.Equal(statusReceivedAt) {
+		t.Fatalf("saved completion = %+v, want timestamp %s", record.Completion, statusReceivedAt)
+	}
+	if view.CompletedAt == nil || !view.CompletedAt.Equal(statusReceivedAt) ||
+		view.ObservedAt == nil || !view.ObservedAt.Equal(statusReceivedAt) {
+		t.Fatalf("completion view = %+v, want timestamps %s", view, statusReceivedAt)
+	}
+}
+
 func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()

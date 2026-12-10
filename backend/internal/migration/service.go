@@ -538,6 +538,9 @@ func (s *Service) observe(ctx context.Context, record Record) observation {
 	if err != nil {
 		return observation{status: engine.Status{Phase: notReadyPhase, Error: err.Error()}, at: now}
 	}
+	if status.Phase == engine.PhaseCompleted {
+		now = s.now().UTC()
+	}
 	return observation{status: status, at: now, workerReady: true, canPause: registration.Engine.Describe().CanPause}
 }
 

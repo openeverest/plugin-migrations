@@ -59,6 +59,8 @@ type Record struct {
 	Completion         *Completion     `json:"completion,omitempty"`
 	// BackupStorage is the staging storage of engines that require one.
 	BackupStorage *BackupStorageRef `json:"backupStorage,omitempty"`
+	// UID identifies the record that owns its Kubernetes worker objects.
+	UID string `json:"-"`
 	// ResourceVersion enables optimistic concurrency; it is not serialized.
 	ResourceVersion string `json:"-"`
 }

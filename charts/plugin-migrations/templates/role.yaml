@@ -21,7 +21,8 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     # update: scale the worker from 0 to 1 once its bootstrap Job succeeded.
-    verbs: ["create", "get", "update"]
+    # delete: retire the worker after saving the migration result.
+    verbs: ["create", "get", "update", "delete"]
   # One-shot bootstrap that clears state a previous migration left on the target.
   - apiGroups: ["batch"]
     resources: ["jobs"]

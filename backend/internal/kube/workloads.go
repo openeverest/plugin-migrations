@@ -11,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -293,6 +294,35 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 		return migration.WorkerState{Ready: true}, nil
 	}
 	return migration.WorkerState{Message: "Waiting for the migration worker to become available"}, nil
+}
+
+// DeleteDeployment stops the worker by deleting its Deployment and dependents.
+// The record and its other owned resources remain available as history.
+func (w *Workloads) DeleteDeployment(ctx context.Context, record migration.Record) error {
+	deployments := w.client.AppsV1().Deployments(w.namespace)
+	deployment, err := deployments.Get(ctx, record.ID, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get worker Deployment: %w", err)
+	}
+	owner := metav1.GetControllerOf(deployment)
+	if owner == nil || owner.APIVersion != "v1" || owner.Kind != "ConfigMap" ||
+		owner.Name != record.ID || string(owner.UID) != record.UID {
+		return fmt.Errorf("worker Deployment %s is not owned by the migration record", record.ID)
+	}
+	if deployment.DeletionTimestamp != nil {
+		return nil
+	}
+	err = deployments.Delete(ctx, deployment.Name, metav1.DeleteOptions{
+		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
+		Preconditions:     &metav1.Preconditions{UID: &deployment.UID},
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete worker Deployment: %w", err)
+	}
+	return nil
 }
 
 // TargetHasWorkers reports whether any worker or bootstrap pod for the target

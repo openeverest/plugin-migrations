@@ -8,10 +8,14 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 	"github.com/openeverest/plugin-migrations/backend/internal/everest"
@@ -333,6 +337,59 @@ func TestWorkloadsBootstrapGatesWorker(t *testing.T) {
 	}
 	if state, err := workloads.Sync(ctx, "mig-abc"); err != nil || state.Failed {
 		t.Fatalf("running worker must not depend on the bootstrap Job: %+v %v", state, err)
+	}
+}
+
+func TestDeleteWorkerDeployment(t *testing.T) {
+	ctx := context.Background()
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: "mig-abc", Namespace: testNamespace, UID: "record-uid",
+		Labels: map[string]string{labelManagedBy: managedByValue},
+	}, Data: map[string]string{recordKey: `{"id":"mig-abc"}`}}
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: record.Name, Namespace: testNamespace, UID: "deployment-uid",
+		OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "v1", Kind: "ConfigMap", Name: record.Name, UID: record.UID, Controller: ptr.To(true)},
+		},
+	}}
+	client := fake.NewSimpleClientset(record, deployment)
+	stored, err := NewStore(client, testNamespace).Get(ctx, record.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
+	stale := stored
+	stale.UID = "old-record-uid"
+	if err := workloads.DeleteDeployment(ctx, stale); err == nil {
+		t.Fatal("accepted deletion with a stale record UID")
+	}
+
+	client.ClearActions()
+	for range 2 {
+		if err := workloads.DeleteDeployment(ctx, stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.AppsV1().Deployments(testNamespace).Get(ctx, deployment.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("worker Deployment still exists: %v", err)
+	}
+	if _, err := NewStore(client, testNamespace).Get(ctx, record.Name); err != nil {
+		t.Fatalf("migration record was removed: %v", err)
+	}
+	deletes := 0
+	for _, action := range client.Actions() {
+		if !action.Matches("delete", "deployments") {
+			continue
+		}
+		deletes++
+		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+		if ptr.Deref(options.PropagationPolicy, "") != metav1.DeletePropagationForeground ||
+			options.Preconditions == nil || ptr.Deref(options.Preconditions.UID, "") != deployment.UID {
+			t.Fatalf("delete options = %+v", options)
+		}
+	}
+	if deletes != 1 {
+		t.Fatalf("Deployment deletes = %d, want 1", deletes)
 	}
 }
 

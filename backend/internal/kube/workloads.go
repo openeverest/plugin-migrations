@@ -328,14 +328,40 @@ func (w *Workloads) DeleteDeployment(ctx context.Context, record migration.Recor
 	return nil
 }
 
-// TargetHasWorkers reports whether any worker or bootstrap pod for the target
-// still runs, including pods of deleted migrations that are shutting down.
-func (w *Workloads) TargetHasWorkers(ctx context.Context, target everest.InstanceRef) (bool, error) {
+// TargetHasWorkloads reports whether a prior migration can still run a worker
+// or bootstrap pod against the target, including during garbage collection.
+func (w *Workloads) TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error) {
 	selector := labels.SelectorFromSet(labels.Set{
 		labelManagedBy: managedByValue,
 		labelTarget:    targetLabelValue(target.K8sCluster, target.Namespace, target.Name),
 	})
-	pods, err := w.client.CoreV1().Pods(w.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	options := metav1.ListOptions{LabelSelector: selector.String()}
+	// Check controllers before their Pods so a gap between Pods cannot
+	// release a target while a controller can still create a replacement.
+	deployments, err := w.client.AppsV1().Deployments(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list worker Deployments: %w", err)
+	}
+	if len(deployments.Items) > 0 {
+		return true, nil
+	}
+	replicaSets, err := w.client.AppsV1().ReplicaSets(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list worker ReplicaSets: %w", err)
+	}
+	if len(replicaSets.Items) > 0 {
+		return true, nil
+	}
+	jobs, err := w.client.BatchV1().Jobs(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list bootstrap Jobs: %w", err)
+	}
+	for _, job := range jobs.Items {
+		if !jobCondition(&job, batchv1.JobComplete) && !jobCondition(&job, batchv1.JobFailed) {
+			return true, nil
+		}
+	}
+	pods, err := w.client.CoreV1().Pods(w.namespace).List(ctx, options)
 	if err != nil {
 		return false, fmt.Errorf("list worker pods: %w", err)
 	}

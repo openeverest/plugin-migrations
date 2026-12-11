@@ -90,9 +90,9 @@ type Workloads interface {
 	// DeleteDeployment requests cascading deletion of the completed worker.
 	DeleteDeployment(ctx context.Context, record Record) error
 	BaseURL(id string, port int32) string
-	// TargetHasWorkers reports pods still running against the target, including
-	// those of deleted migrations that are shutting down.
-	TargetHasWorkers(ctx context.Context, target everest.InstanceRef) (bool, error)
+	// TargetHasWorkloads checks for Pods and controllers that can still run
+	// against the target, including those of deleted migrations.
+	TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error)
 }
 
 // WorkerState describes the worker's rollout, independent of migration progress.

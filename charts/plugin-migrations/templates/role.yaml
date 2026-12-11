@@ -22,11 +22,15 @@ rules:
     resources: ["deployments"]
     # update: scale the worker from 0 to 1 once its bootstrap Job succeeded.
     # delete: retire the worker after saving the migration result.
-    verbs: ["create", "get", "update", "delete"]
+    verbs: ["create", "get", "list", "update", "delete"]
+  # A ReplicaSet can outlive its Deployment while garbage collection runs.
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["list"]
   # One-shot bootstrap that clears state a previous migration left on the target.
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get"]
+    verbs: ["create", "get", "list"]
   # Refuse a new migration while an earlier worker for the same target still runs.
   - apiGroups: [""]
     resources: ["pods"]

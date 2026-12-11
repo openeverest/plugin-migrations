@@ -132,7 +132,7 @@ func (f *fakeWorkloads) DeleteDeployment(ctx context.Context, record Record) err
 func (f *fakeWorkloads) BaseURL(id string, port int32) string {
 	return fmt.Sprintf("http://%s:%d", id, port)
 }
-func (f *fakeWorkloads) TargetHasWorkers(context.Context, everest.InstanceRef) (bool, error) {
+func (f *fakeWorkloads) TargetHasWorkloads(context.Context, everest.InstanceRef) (bool, error) {
 	return f.targetBusy, nil
 }
 

@@ -393,7 +393,7 @@ func TestDeleteWorkerDeployment(t *testing.T) {
 	}
 }
 
-func TestTargetHasWorkers(t *testing.T) {
+func TestTargetHasWorkloads(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	record, err := NewStore(client, testNamespace).Create(ctx, testRecord())
@@ -418,16 +418,54 @@ func TestTargetHasWorkers(t *testing.T) {
 		}
 	}
 	busy := func(ref everest.InstanceRef) bool {
-		got, err := workloads.TargetHasWorkers(ctx, ref)
+		got, err := workloads.TargetHasWorkloads(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
 
+	if err := NewStore(client, testNamespace).Delete(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) || busy(other) {
+		t.Fatal("a Deployment without Pods must reserve only its own target")
+	}
+	if err := client.AppsV1().Deployments(testNamespace).Delete(ctx, deployment.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Conditions = nil
+	if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("an unfinished bootstrap Job without Pods must block the target")
+	}
 	addPod("bootstrap", job.Spec.Template.Labels, corev1.PodSucceeded)
-	if busy(target) {
-		t.Fatal("a finished bootstrap pod must not block the target")
+	for _, condition := range []batchv1.JobConditionType{batchv1.JobComplete, batchv1.JobFailed} {
+		job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue}}
+		if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if busy(target) {
+			t.Fatalf("a %s bootstrap Job and its terminal Pod must release the target", condition)
+		}
+	}
+
+	replicaSets := client.AppsV1().ReplicaSets(testNamespace)
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: testNamespace, Labels: deployment.Spec.Template.Labels}}
+	if _, err := replicaSets.Create(ctx, rs, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("a remaining ReplicaSet without Pods must block the target")
+	}
+	if err := replicaSets.Delete(ctx, rs.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	addPod("worker", deployment.Spec.Template.Labels, corev1.PodRunning)
 	if !busy(target) {

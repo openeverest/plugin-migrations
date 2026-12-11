@@ -307,7 +307,7 @@ func (s *Service) ensureTargetIsFree(ctx context.Context, target Endpoint) error
 			return newError(KindConflict, fmt.Sprintf("target instance already has a migration (%s); delete it before starting a new one", record.Name))
 		}
 	}
-	busy, err := s.workloads.TargetHasWorkers(ctx, target.instanceRef())
+	busy, err := s.workloads.TargetHasWorkloads(ctx, target.instanceRef())
 	if err != nil {
 		return err
 	}

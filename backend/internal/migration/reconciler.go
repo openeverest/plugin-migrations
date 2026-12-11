@@ -8,9 +8,8 @@ import (
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 )
 
-// Reconcile refreshes active migrations, saves completed results and starts
-// idle workers, so a migration starts even when no browser is open. It needs
-// no user token: it only talks to workers and the record store.
+// Reconcile refreshes active migrations, starts idle workers, and retires
+// workers after their completed result is saved.
 func (s *Service) Reconcile(ctx context.Context) {
 	records, err := s.store.List(ctx)
 	if err != nil {
@@ -37,21 +36,31 @@ func (s *Service) Reconcile(ctx context.Context) {
 
 func (s *Service) reconcileRecord(ctx context.Context, id string) {
 	record, err := s.store.Get(ctx, id)
+
 	if err != nil {
 		if KindOf(err) != KindNotFound {
 			log.Printf("migration %s: read record: %v", id, err)
 		}
+
 		return
 	}
+
 	record, observed, err := s.refresh(ctx, record)
+
 	if err == nil && record.StartedAt == nil && observed.status.Idle {
 		if started, ok := s.start(ctx, record); ok {
 			record, observed, err = s.refresh(ctx, started)
 		}
 	}
+
 	if err != nil {
 		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
+	} else if record.Completion != nil && record.Completion.validate() == nil {
+		if err := s.workloads.DeleteDeployment(ctx, record); err != nil {
+			log.Printf("migration %s: retire worker Deployment: %v", id, err)
+		}
 	}
+
 	s.storeObservation(id, observed)
 }
 

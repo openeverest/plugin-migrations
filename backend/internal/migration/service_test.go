@@ -104,11 +104,12 @@ func (m *memoryStore) Delete(_ context.Context, id string) error {
 }
 
 type fakeWorkloads struct {
-	applied    map[string]engine.WorkerSpec
-	state      WorkerState
-	applyErr   error
-	targetBusy bool
-	syncCalls  atomic.Int32
+	applied          map[string]engine.WorkerSpec
+	state            WorkerState
+	applyErr         error
+	targetBusy       bool
+	syncCalls        atomic.Int32
+	deleteDeployment func(context.Context, Record) error
 }
 
 func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.WorkerSpec) error {
@@ -121,6 +122,12 @@ func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.Wo
 func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) {
 	f.syncCalls.Add(1)
 	return f.state, nil
+}
+func (f *fakeWorkloads) DeleteDeployment(ctx context.Context, record Record) error {
+	if f.deleteDeployment == nil {
+		return nil
+	}
+	return f.deleteDeployment(ctx, record)
 }
 func (f *fakeWorkloads) BaseURL(id string, port int32) string {
 	return fmt.Sprintf("http://%s:%d", id, port)

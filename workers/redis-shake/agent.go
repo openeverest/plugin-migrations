@@ -902,6 +902,15 @@ func (a *Agent) Status() Status {
 	case stageFailed:
 		return Status{State: StateFailed, Error: a.failure}
 	case stageCompleted:
+		// Recovery can mark the copy complete while its heartbeat cleanup runs.
+		// Keep the worker alive until that cleanup attempt exits.
+		if a.cutoverDone != nil {
+			select {
+			case <-a.cutoverDone:
+			default:
+				return Status{State: StateFinalizing, Message: "Finishing cutover cleanup", CopyDone: true, InitialSyncCompleted: true}
+			}
+		}
 		return Status{State: StateCompleted, Message: "Migration completed.", CopyDone: true, InitialSyncCompleted: true}
 	}
 	status := Status{State: StateRunning, InitialSyncCompleted: a.initialSync}

@@ -464,8 +464,8 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 }
 
 // Delete removes the record and, through ownership, its worker. Target data
-// stays. Engines that leave state on the source or target (Teardowner) clean
-// it up first; force skips that step, e.g. when the source no longer exists.
+// stays. A migration without a valid completion uses the engine's teardown
+// when available. Force skips teardown, e.g. when the source no longer exists.
 func (s *Service) Delete(ctx context.Context, token, id string, force bool) error {
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -474,7 +474,8 @@ func (s *Service) Delete(ctx context.Context, token, id string, force bool) erro
 	if err := s.authorizeMutation(ctx, token, record); err != nil {
 		return hideForbidden(err)
 	}
-	if !force {
+	completed := record.Completion != nil && record.Completion.validate() == nil
+	if !force && !completed {
 		if err := s.teardown(ctx, record); err != nil {
 			return err
 		}

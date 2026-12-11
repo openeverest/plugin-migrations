@@ -87,6 +87,8 @@ type Workloads interface {
 	Apply(ctx context.Context, record Record, worker engine.WorkerSpec) error
 	// Sync advances the worker rollout (bootstrap, then worker) and reports it.
 	Sync(ctx context.Context, id string) (WorkerState, error)
+	// DeleteDeployment requests cascading deletion of the completed worker.
+	DeleteDeployment(ctx context.Context, record Record) error
 	BaseURL(id string, port int32) string
 	// TargetHasWorkers reports pods still running against the target, including
 	// those of deleted migrations that are shutting down.

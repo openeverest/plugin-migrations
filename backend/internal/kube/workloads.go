@@ -273,6 +273,9 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 	if err != nil {
 		return migration.WorkerState{}, err
 	}
+	if deployment.DeletionTimestamp != nil {
+		return migration.WorkerState{Message: "The migration worker is shutting down"}, nil
+	}
 	if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
 		job, err := w.client.BatchV1().Jobs(w.namespace).Get(ctx, id+bootstrapSuffix, metav1.GetOptions{})
 		if err != nil {

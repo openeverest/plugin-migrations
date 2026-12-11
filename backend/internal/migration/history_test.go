@@ -149,6 +149,10 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	h.service.store = updateInterceptStore{Store: h.store, update: func(context.Context, Record) (Record, error) {
 		return Record{}, errors.New("storage unavailable")
 	}}
+	h.workloads.deleteDeployment = func(context.Context, Record) error {
+		t.Fatal("reconciliation attempted to delete a worker with an unsaved completion")
+		return nil
+	}
 	if _, err := h.service.Get(ctx, "jwt", "mig-1"); KindOf(err) != KindUnavailable {
 		t.Fatalf("save failure = %v", err)
 	}
@@ -237,6 +241,10 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 	if _, err := h.store.Update(ctx, record); err != nil {
 		t.Fatal(err)
 	}
+	h.workloads.deleteDeployment = func(context.Context, Record) error {
+		t.Fatal("invalid completion triggered worker deletion")
+		return nil
+	}
 	view, err := h.service.Get(ctx, "jwt", "mig-1")
 	if err != nil || view.Phase != engine.PhaseUnknown || view.Error == "" || view.CompletedAt != nil {
 		t.Fatalf("invalid snapshot trusted: %+v, %v", view, err)
@@ -254,7 +262,50 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 	}
 }
 
-func TestCompletedRecordDeletionStillCleansRunningWorker(t *testing.T) {
+func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	h.service.Reconcile(ctx)
+
+	attempts := 0
+	h.workloads.deleteDeployment = func(ctx context.Context, record Record) error {
+		attempts++
+		saved, err := h.store.Get(ctx, record.ID)
+		if err != nil || saved.Completion == nil || !reflect.DeepEqual(saved.Completion, record.Completion) {
+			t.Fatalf("worker deletion before durable completion: %+v, %v", saved, err)
+		}
+		if attempts == 1 {
+			return errors.New("Kubernetes temporarily unavailable")
+		}
+		return nil
+	}
+
+	h.controller.status = engine.Status{Phase: engine.PhaseFailed}
+	h.service.Reconcile(ctx)
+	if attempts != 0 {
+		t.Fatal("failed migration was retired")
+	}
+
+	h.controller.status = completedObservation().status
+	h.service.Reconcile(ctx)
+	if attempts != 1 {
+		t.Fatalf("worker deletion attempts = %d, want 1", attempts)
+	}
+	before, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || before.Phase != engine.PhaseCompleted || before.CompletedAt == nil {
+		t.Fatalf("deployment delete failure hid completed result: %+v, %v", before, err)
+	}
+	h.service.Reconcile(ctx)
+	after, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || attempts != 2 || !reflect.DeepEqual(before, after) {
+		t.Fatalf("retirement retry = %d attempts, %+v, %v", attempts, after, err)
+	}
+}
+
+func TestCompletedRecordDeletionDoesNotCallWorkerTeardown(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	h.engine.teardown = &teardownController{fakeController: h.controller}
@@ -266,8 +317,8 @@ func TestCompletedRecordDeletionStillCleansRunningWorker(t *testing.T) {
 	if _, err := h.service.Get(ctx, "jwt", "mig-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil || h.engine.teardown.calls != 1 {
-		t.Fatalf("existing deletion policy changed: %d calls, %v", h.engine.teardown.calls, err)
+	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil || h.engine.teardown.calls != 0 {
+		t.Fatalf("completed history deletion: %d worker calls, %v", h.engine.teardown.calls, err)
 	}
 }
 

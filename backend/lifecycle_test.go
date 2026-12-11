@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/api"
@@ -193,6 +194,9 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 		t.Fatalf("completed history after restart = %d %v", status, history)
 	}
 	restarted.Reconcile(ctx)
+	if _, err := clientset.AppsV1().Deployments(namespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("completed worker Deployment still exists after reconcile: %v", err)
+	}
 
 	status, list := call(http.MethodGet, "/api/migrations", "")
 	if migrations, _ := list["migrations"].([]any); status != http.StatusOK || len(migrations) != 1 {

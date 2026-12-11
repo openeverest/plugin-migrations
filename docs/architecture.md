@@ -289,11 +289,11 @@ save failure does not replay the command or report that it was rejected.
 The response explains that the command was accepted and the result needs to
 be refreshed.
 
-This persistence does not stop completed workers or release their destination:
-the user still deletes the previous migration before another can use that
-instance, and deletion retains the existing engine teardown/force behavior.
-PCSM keeps its own durable checkpoints in the target cluster, so a worker
-restart resumes replication without the backend's help.
+Once the result is saved, the reconciler requests cascading deletion of the
+worker Deployment and retries if the request fails. The ConfigMap and its
+other owned resources remain until the user deletes the migration. The target
+stays reserved while its record exists. During replication, PCSM keeps its own
+durable checkpoints in the target cluster and can resume after a worker restart.
 
 `migration.Store` is an interface, so a Migration CRD and controller can replace
 it later (for GitOps) without changing the domain service.
@@ -335,13 +335,15 @@ it later (for GitOps) without changing the domain service.
    Deployment is available and get the worker status. If the record was never
    started and the worker reports `idle`, call `Start(options)` and stamp
    `startedAt`. The migration therefore starts even when the browser is closed.
-   Persist an observed completed result; records with a saved result no longer
-   query or synchronize their worker for status.
+   Persist an observed completed result, then delete the worker Deployment.
+   Records with a saved result no longer query or synchronize their worker for
+   status.
 3. **Act** (`pause`/`resume`/`cutover`): check the caller's access, check the
    action is allowed for the live phase, then call the controller. A saved
    final result rejects these actions without contacting the worker.
-4. **Delete**: if the engine's controller is a `Teardowner` and the migration
-   was started, call `Teardown` first (PostgreSQL: drop the subscription, the
+4. **Delete**: completed history is deleted through the ConfigMap. For a
+   started migration without a valid completion, call `Teardown` first if
+   supported (PostgreSQL: drop the subscription, the
    source slot and publication, and the heartbeat tables; MySQL: remove the
    replication channel and the `openeverest_migration` databases; SQL
    Server: drop the S3 credentials, the bucket's objects and the state

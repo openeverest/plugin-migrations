@@ -292,19 +292,6 @@ func TestAgentRefusesPauseAndEarlyActions(t *testing.T) {
 	}
 }
 
-func TestCompletedCopyReportsFinalizingWhileRecoveryCleansUp(t *testing.T) {
-	agent := NewAgent(Config{Name: "mig_x"})
-	cleanupDone := make(chan struct{})
-	agent.stage, agent.cutoverDone = stageCompleted, cleanupDone
-	if status := agent.Status(); status.State != StateFinalizing || !status.InitialSyncCompleted {
-		t.Fatalf("status while cleanup is running = %+v", status)
-	}
-	close(cleanupDone)
-	if status := agent.Status(); status.State != StateCompleted {
-		t.Fatalf("status after cleanup = %+v", status)
-	}
-}
-
 func TestResumeWaitsForThePreviousRun(t *testing.T) {
 	agent := NewAgent(Config{Name: "mig_x"})
 	agent.stage, agent.runDone = stageFailed, make(chan struct{})

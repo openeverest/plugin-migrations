@@ -245,6 +245,7 @@ func (c *teardownController) Teardown(context.Context) error {
 }
 
 type fakeEngine struct {
+	id         string
 	controller engine.Controller
 	prepareErr error
 	// needsStorage makes the engine require a backup storage.
@@ -254,9 +255,9 @@ type fakeEngine struct {
 	teardown *teardownController
 }
 
-func (e *fakeEngine) ID() string { return "fake" }
+func (e *fakeEngine) ID() string { return e.id }
 func (e *fakeEngine) Describe() engine.Descriptor {
-	return engine.Descriptor{ID: "fake", SourceDatabaseTypes: []string{"mongodb"}, TargetDatabaseTypes: []string{"mongodb"}, TargetProviders: []string{"psmdb"}, CanPause: true,
+	return engine.Descriptor{ID: e.id, SourceDatabaseTypes: []string{"mongodb"}, TargetDatabaseTypes: []string{"mongodb"}, TargetProviders: []string{"psmdb"}, CanPause: true,
 		RequiresBackupStorage: e.needsStorage}
 }
 func (e *fakeEngine) Supports(source, target engine.EndpointInfo) bool {
@@ -291,9 +292,13 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
+	return newHarnessForEngine(t, "fake")
+}
+
+func newHarnessForEngine(t *testing.T, engineID string) *harness {
 	t.Helper()
 	controller := &fakeController{status: engine.Status{Phase: engine.PhaseStarting, Idle: true}}
-	fake := &fakeEngine{controller: controller}
+	fake := &fakeEngine{id: engineID, controller: controller}
 	registry, err := engine.NewRegistry(engine.Registration{Engine: fake, Runner: engine.RunnerConfig{Image: "img:1", ImagePullPolicy: "IfNotPresent"}})
 	if err != nil {
 		t.Fatal(err)

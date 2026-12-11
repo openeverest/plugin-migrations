@@ -140,9 +140,11 @@ func TestCompletionTimestampRecordsWhenWorkerReportsCompletion(t *testing.T) {
 }
 
 func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
-	h := newHarness(t)
+	h := newHarnessForEngine(t, pcsm.ID)
 	ctx := context.Background()
-	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+	request := externalRequest()
+	request.Engine = pcsm.ID
+	if _, err := h.service.Create(ctx, "jwt", request); err != nil {
 		t.Fatal(err)
 	}
 	h.controller.status = completedObservation().status
@@ -231,9 +233,11 @@ func TestNoncompletedMigrationsKeepLiveStatus(t *testing.T) {
 }
 
 func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
-	h := newHarness(t)
+	h := newHarnessForEngine(t, pcsm.ID)
 	ctx := context.Background()
-	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+	request := externalRequest()
+	request.Engine = pcsm.ID
+	if _, err := h.service.Create(ctx, "jwt", request); err != nil {
 		t.Fatal(err)
 	}
 	record, _ := h.store.Get(ctx, "mig-1")
@@ -257,15 +261,17 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 	if h.controller.statusCalls != 0 || h.workloads.syncCalls.Load() != 0 {
 		t.Fatal("invalid snapshot triggered live worker operations")
 	}
-	if _, err := h.service.Create(ctx, "jwt", externalRequest()); KindOf(err) != KindConflict {
+	if _, err := h.service.Create(ctx, "jwt", request); KindOf(err) != KindConflict {
 		t.Fatalf("invalid result released destination: %v", err)
 	}
 }
 
 func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
-	h := newHarness(t)
+	h := newHarnessForEngine(t, pcsm.ID)
 	ctx := context.Background()
-	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+	request := externalRequest()
+	request.Engine = pcsm.ID
+	if _, err := h.service.Create(ctx, "jwt", request); err != nil {
 		t.Fatal(err)
 	}
 	h.service.Reconcile(ctx)
@@ -305,7 +311,7 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	}
 }
 
-func TestCompletedRecordDeletionDoesNotCallWorkerTeardown(t *testing.T) {
+func TestCompletedNonPCSMWorkerRemainsAvailableForTeardown(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	h.engine.teardown = &teardownController{fakeController: h.controller}
@@ -314,10 +320,16 @@ func TestCompletedRecordDeletionDoesNotCallWorkerTeardown(t *testing.T) {
 	}
 	h.service.Reconcile(ctx)
 	h.controller.status = completedObservation().status
-	if _, err := h.service.Get(ctx, "jwt", "mig-1"); err != nil {
-		t.Fatal(err)
+	h.workloads.deleteDeployment = func(context.Context, Record) error {
+		t.Fatal("reconciliation tried to retire a non-PCSM worker")
+		return nil
 	}
-	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil || h.engine.teardown.calls != 0 {
+	h.service.Reconcile(ctx)
+	view, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || view.Phase != engine.PhaseCompleted || view.CompletedAt == nil {
+		t.Fatalf("non-PCSM completion = %+v, %v", view, err)
+	}
+	if err := h.service.Delete(ctx, "jwt", "mig-1", false); err != nil || h.engine.teardown.calls != 1 {
 		t.Fatalf("completed history deletion: %d worker calls, %v", h.engine.teardown.calls, err)
 	}
 }

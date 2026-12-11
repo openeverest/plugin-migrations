@@ -6,10 +6,11 @@ import (
 	"time"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
+	"github.com/openeverest/plugin-migrations/backend/internal/engine/pcsm"
 )
 
 // Reconcile refreshes active migrations, starts idle workers, and retires
-// workers after their completed result is saved.
+// PCSM workers after their completed result is saved.
 func (s *Service) Reconcile(ctx context.Context) {
 	records, err := s.store.List(ctx)
 	if err != nil {
@@ -55,7 +56,7 @@ func (s *Service) reconcileRecord(ctx context.Context, id string) {
 
 	if err != nil {
 		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
-	} else if record.Completion != nil && record.Completion.validate() == nil {
+	} else if record.Engine == pcsm.ID && observed.status.Phase == engine.PhaseCompleted {
 		if err := s.workloads.DeleteDeployment(ctx, record); err != nil {
 			log.Printf("migration %s: retire worker Deployment: %v", id, err)
 		}

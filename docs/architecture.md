@@ -289,11 +289,12 @@ save failure does not replay the command or report that it was rejected.
 The response explains that the command was accepted and the result needs to
 be refreshed.
 
-Once the result is saved, the reconciler requests cascading deletion of the
-worker Deployment and retries if the request fails. The ConfigMap and its
-other owned resources remain until the user deletes the migration. The target
-stays reserved while its record exists. During replication, PCSM keeps its own
-durable checkpoints in the target cluster and can resume after a worker restart.
+Once a PCSM result is saved, the reconciler requests cascading deletion of the
+worker Deployment and retries if the request fails. The ConfigMap owns the
+other migration resources until the user deletes the record. For other
+engines, deleting the migration stops the worker after its engine cleanup.
+The target stays reserved while its record exists. During replication, PCSM
+keeps durable checkpoints in the target cluster and can resume after a restart.
 
 `migration.Store` is an interface, so a Migration CRD and controller can replace
 it later (for GitOps) without changing the domain service.
@@ -335,15 +336,14 @@ it later (for GitOps) without changing the domain service.
    Deployment is available and get the worker status. If the record was never
    started and the worker reports `idle`, call `Start(options)` and stamp
    `startedAt`. The migration therefore starts even when the browser is closed.
-   Persist an observed completed result, then delete the worker Deployment.
+   Persist an observed completed result, then delete the Deployment for PCSM.
    Records with a saved result no longer query or synchronize their worker for
    status.
 3. **Act** (`pause`/`resume`/`cutover`): check the caller's access, check the
    action is allowed for the live phase, then call the controller. A saved
    final result rejects these actions without contacting the worker.
-4. **Delete**: completed history is deleted through the ConfigMap. For a
-   started migration without a valid completion, call `Teardown` first if
-   supported (PostgreSQL: drop the subscription, the
+4. **Delete**: if the engine's controller is a `Teardowner` and the migration
+   was started, call `Teardown` first (PostgreSQL: drop the subscription, the
    source slot and publication, and the heartbeat tables; MySQL: remove the
    replication channel and the `openeverest_migration` databases; SQL
    Server: drop the S3 credentials, the bucket's objects and the state
@@ -799,10 +799,9 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
 4. **RBAC for actions.** OpenEverest has no plugin-facing "can update instance"
    check. v0.1 uses `read-connection` as the gate for mutations.
 5. **One migration per target.** PCSM keeps a single lease and checkpoint per
-   target, and `pcsm reset` is only safe while no worker runs against it. A
-   completed migration's worker keeps running until its record is deleted, so
-   the backend rejects a new migration while the target has any migration
-   record or a worker pod that is still shutting down.
+   target, and `pcsm reset` requires all previous workers to stop. The backend
+   rejects a new migration while the target has any migration record or a worker
+   pod that is still shutting down.
 6. **PostgreSQL WAL retention.** The source slot retains WAL while a migration
    runs or is paused. Delete tears it down; a forced delete leaves it for the
    user. A status warning or a `max_slot_wal_keep_size` check would help.

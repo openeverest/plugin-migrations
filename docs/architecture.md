@@ -293,8 +293,9 @@ Once a PCSM result is saved, the reconciler requests cascading deletion of the
 worker Deployment and retries if the request fails. The ConfigMap owns the
 other migration resources until the user deletes the record. For other
 engines, deleting the migration stops the worker after its engine cleanup.
-The target stays reserved while its record exists. During replication, PCSM
-keeps durable checkpoints in the target cluster and can resume after a restart.
+A completed PCSM record can stay in history when another PCSM migration starts
+against the same target. During replication, PCSM keeps durable checkpoints in
+the target cluster and can resume after a restart.
 
 `migration.Store` is an interface, so a Migration CRD and controller can replace
 it later (for GitOps) without changing the domain service.
@@ -322,9 +323,8 @@ it later (for GitOps) without changing the domain service.
       bundle key in `spec.tls.ca.secretKeyRef`, with its ServiceAccount,
       because the API never returns credentials. Secret names come from the
       storage, never from the request.
-   4. Reject a target that already has a migration record, whatever its phase,
-      or a worker pod still shutting down (see §11, "One migration per
-      target"). Users delete the previous migration first.
+   4. Check for existing migration records and workloads for this target
+      (see §11, "One migration per target").
    5. `engine.Prepare`, then create the ConfigMap and the owned Secret,
       Deployment and Service. Engines can add a one-shot **bootstrap** Job;
       the Deployment then starts at zero replicas and the reconciler scales it
@@ -799,9 +799,12 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
 4. **RBAC for actions.** OpenEverest has no plugin-facing "can update instance"
    check. v0.1 uses `read-connection` as the gate for mutations.
 5. **One migration per target.** PCSM keeps a single lease and checkpoint per
-   target, and `pcsm reset` requires all previous workers to stop. The backend
-   rejects a new migration while the target has any migration record or a worker
-   pod that is still shutting down.
+   target, and `pcsm reset` requires all previous workers to stop. A new PCSM
+   migration can pass existing PCSM records with a valid saved completion.
+   All other matching records reserve the target. Before admitting any new
+   migration, the backend checks for worker Deployments, ReplicaSets,
+   unfinished bootstrap Jobs, and nonterminal Pods for the target, including
+   workloads still being removed after their record was deleted.
 6. **PostgreSQL WAL retention.** The source slot retains WAL while a migration
    runs or is paused. Delete tears it down; a forced delete leaves it for the
    user. A status warning or a `max_slot_wal_keep_size` check would help.

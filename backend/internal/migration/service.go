@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
+	"github.com/openeverest/plugin-migrations/backend/internal/engine/pcsm"
 	"github.com/openeverest/plugin-migrations/backend/internal/everest"
 )
 
@@ -124,7 +125,7 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
-	if err := s.ensureTargetIsFree(ctx, target); err != nil {
+	if err := s.ensureTargetIsFree(ctx, target, request.Engine); err != nil {
 		return View{}, err
 	}
 
@@ -294,20 +295,25 @@ func (s *Service) readStorageCA(ctx context.Context, ref BackupStorageRef, secre
 	return string(data[secretKey.Key]), nil
 }
 
-// ensureTargetIsFree allows one migration per target, completed or not. PCSM
-// keeps a single lease and checkpoint per target, and a still-running worker
-// of an earlier migration would undo the new migration's state reset.
-func (s *Service) ensureTargetIsFree(ctx context.Context, target Endpoint) error {
+// A new PCSM run can keep completed PCSM records once the old workloads are
+// gone. The new bootstrap resets the shared lease and checkpoints in the target.
+func (s *Service) ensureTargetIsFree(ctx context.Context, target Endpoint, engineID string) error {
 	records, err := s.store.List(ctx)
 	if err != nil {
 		return err
 	}
+	ref := target.instanceRef()
 	for _, record := range records {
-		if record.Target.instanceRef() == target.instanceRef() {
-			return newError(KindConflict, fmt.Sprintf("target instance already has a migration (%s); delete it before starting a new one", record.Name))
+		if record.Target.instanceRef() != ref {
+			continue
 		}
+		if engineID == pcsm.ID && record.Engine == pcsm.ID &&
+			record.Completion != nil && record.Completion.validate() == nil {
+			continue
+		}
+		return newError(KindConflict, fmt.Sprintf("target instance already has a migration (%s); delete it before starting a new one", record.Name))
 	}
-	busy, err := s.workloads.TargetHasWorkloads(ctx, target.instanceRef())
+	busy, err := s.workloads.TargetHasWorkloads(ctx, ref)
 	if err != nil {
 		return err
 	}

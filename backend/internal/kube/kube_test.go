@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
@@ -473,6 +475,29 @@ func TestTargetHasWorkloads(t *testing.T) {
 	}
 	if busy(other) {
 		t.Fatal("a worker must not block other targets")
+	}
+	pods := client.CoreV1().Pods(testNamespace)
+	pod, err := pods.Get(ctx, "worker", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	if _, err := pods.Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("a terminating worker Pod must block its target until it exits")
+	}
+	if err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	listErr := errors.New("cannot list replica sets")
+	client.PrependReactor("list", "replicasets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, listErr
+	})
+	if _, err := workloads.TargetHasWorkloads(ctx, target); !errors.Is(err, listErr) {
+		t.Fatalf("list error = %v, want %v", err, listErr)
 	}
 }
 

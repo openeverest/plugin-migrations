@@ -74,7 +74,7 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 		t.Fatalf("view mutation changed history: %+v, %v", again, err)
 	}
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); KindOf(err) != KindConflict {
-		t.Fatalf("completed record must still reserve destination: %v", err)
+		t.Fatalf("completed non-PCSM record must still reserve destination: %v", err)
 	}
 	h.everest.denied["shop/orders"] = everest.ErrForbidden
 	if _, err := restarted.Get(ctx, "jwt", "mig-1"); KindOf(err) != KindNotFound {
@@ -82,6 +82,33 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	}
 	if list, err := restarted.List(ctx, "jwt"); err != nil || len(list) != 0 {
 		t.Fatalf("inaccessible history listed: %+v, %v", list, err)
+	}
+}
+
+func TestCreateRejectsReuseAcrossEngines(t *testing.T) {
+	for _, test := range []struct {
+		existing, requested string
+	}{
+		{existing: pcsm.ID, requested: "fake"},
+		{existing: "fake", requested: pcsm.ID},
+	} {
+		t.Run(test.existing+"-to-"+test.requested, func(t *testing.T) {
+			h := newHarnessForEngine(t, test.requested)
+			ctx := context.Background()
+			request := externalRequest()
+			request.Engine = test.requested
+			_, err := h.store.Create(ctx, Record{
+				ID: "mig-earlier", Name: "earlier-run", Engine: test.existing,
+				Target:     Endpoint{Type: EndpointInstance, K8sCluster: "main", Namespace: "shop", Name: "orders"},
+				Completion: &Completion{Phase: engine.PhaseCompleted, CompletedAt: h.service.now()},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.service.Create(ctx, "jwt", request); KindOf(err) != KindConflict {
+				t.Fatalf("completed migration from another engine released destination: %v", err)
+			}
+		})
 	}
 }
 

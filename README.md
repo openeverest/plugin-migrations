@@ -186,8 +186,11 @@ Then open **Migrations** in the OpenEverest sidebar.
 - OpenEverest 2.0.0-alpha.1 or later.
 - External sources must be reachable from worker pods in the workload
   namespace.
-- Each target instance can have only one migration at a time, even a
-  completed one: delete the previous migration before starting a new one.
+- Each target instance can have only one active migration. A new PCSM
+  migration can reuse a target once the previous PCSM migration has saved its
+  completion and its worker has shut down. Completed PCSM history stays
+  visible. In other cases, delete the previous migration before starting a new
+  one.
 - The target's connection user (PSMDB `databaseAdmin`) must have the
   privileges PCSM needs. Sharded targets are not validated yet; see the open
   questions in [docs/architecture.md](docs/architecture.md) (§11).

@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -120,12 +123,13 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 		return recorder.Code, decoded
 	}
 
-	status, created := call(http.MethodPost, "/api/migrations", `{
+	create := `{
 		"name": "orders-into-everest", "engine": "pcsm",
 		"source": {"type": "external", "uri": "mongodb://app:s3cret@db1:27017,db2:27017/?replicaSet=rs0"},
 		"target": {"type": "instance", "k8sCluster": "main", "namespace": "shop", "name": "orders"},
 		"options": {"includeNamespaces": ["shop.*"], "replication": {"numWorkers": 4}}
-	}`)
+	}`
+	status, created := call(http.MethodPost, "/api/migrations", create)
 	if status != http.StatusCreated || created["phase"] != "provisioning" {
 		t.Fatalf("create = %d %v", status, created)
 	}
@@ -148,6 +152,15 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 	record, err := clientset.CoreV1().ConfigMaps(namespace).Get(ctx, id, metav1.GetOptions{})
 	if err != nil || strings.Contains(record.Data["migration.json"], "s3cret") || strings.Contains(record.Data["migration.json"], "tpw") {
 		t.Fatalf("record missing or leaks credentials: %v %v", record.Data, err)
+	}
+	jobs := clientset.BatchV1().Jobs(namespace)
+	bootstrap, err := jobs.Get(ctx, id+"-bootstrap", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if _, err := jobs.UpdateStatus(ctx, bootstrap, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
 	}
 
 	service.Reconcile(ctx)
@@ -193,13 +206,29 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 		history["completedAt"] != view["completedAt"] {
 		t.Fatalf("completed history after restart = %d %v", status, history)
 	}
+	reuse := strings.ReplaceAll(create, "orders-into-everest", "more-orders-into-everest")
+	status, conflict := call(http.MethodPost, "/api/migrations", reuse)
+	if message, _ := conflict["error"].(string); status != http.StatusConflict || !strings.Contains(message, "still shutting down") {
+		t.Fatalf("reuse with Deployment still present = %d %v", status, conflict)
+	}
 	restarted.Reconcile(ctx)
 	if _, err := clientset.AppsV1().Deployments(namespace).Get(ctx, id, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("completed worker Deployment still exists after reconcile: %v", err)
 	}
 
+	status, second := call(http.MethodPost, "/api/migrations", reuse)
+	secondID, _ := second["id"].(string)
+	if status != http.StatusCreated || second["phase"] != "provisioning" || secondID == "" || secondID == id {
+		t.Fatalf("reuse after worker removal = %d %v", status, second)
+	}
+	if status, body := call(http.MethodPost, "/api/migrations", reuse); status != http.StatusConflict {
+		t.Fatalf("reuse while second migration is active = %d %v", status, body)
+	}
+	if status, after := call(http.MethodGet, "/api/migrations/"+id, ""); status != http.StatusOK || !reflect.DeepEqual(after, history) {
+		t.Fatalf("history after reuse = %d %v", status, after)
+	}
 	status, list := call(http.MethodGet, "/api/migrations", "")
-	if migrations, _ := list["migrations"].([]any); status != http.StatusOK || len(migrations) != 1 {
+	if migrations, _ := list["migrations"].([]any); status != http.StatusOK || len(migrations) != 2 {
 		t.Fatalf("list = %d %v", status, list)
 	}
 	if status, _ := call(http.MethodDelete, "/api/migrations/"+id, ""); status != http.StatusNoContent {
@@ -207,5 +236,11 @@ func TestEndToEndMigrationLifecycle(t *testing.T) {
 	}
 	if status, _ := call(http.MethodGet, "/api/migrations/"+id, ""); status != http.StatusNotFound {
 		t.Fatalf("get after delete = %d", status)
+	}
+	if _, err := clientset.CoreV1().ConfigMaps(namespace).Get(ctx, secondID, metav1.GetOptions{}); err != nil {
+		t.Fatalf("history deletion affected the new record: %v", err)
+	}
+	if _, err := clientset.AppsV1().Deployments(namespace).Get(ctx, secondID, metav1.GetOptions{}); err != nil {
+		t.Fatalf("history deletion affected the new Deployment: %v", err)
 	}
 }

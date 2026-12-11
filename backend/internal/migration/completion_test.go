@@ -23,7 +23,7 @@ func completedObservation() observation {
 	last := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	return observation{
 		status: engine.Status{
-			Phase: engine.PhaseCompleted, Message: "Completed with cleanup notes", Error: "a retained warning",
+			Phase: engine.PhaseCompleted, Message: "Completed with cleanup notes",
 			Progress: engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 8, LagSeconds: 4,
 				LastReplicatedAt: &last, ReadyForCutover: true},
 		},
@@ -43,7 +43,7 @@ func TestSaveCompletionKeepsFirstResultAndOwnsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Completion{Phase: engine.PhaseCompleted, Message: observed.status.Message, Error: observed.status.Error,
+	want := Completion{Phase: engine.PhaseCompleted, Message: observed.status.Message,
 		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 8, LagSeconds: 4, LastReplicatedAt: &wantLast},
 		CompletedAt: observed.at}
 	if !reflect.DeepEqual(saved.Completion, &want) {

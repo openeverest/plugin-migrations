@@ -9,12 +9,11 @@ import (
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 )
 
-// Completion is the first durably observed final result, independent of a worker.
+// Completion is the first durably observed successful result, independent of a worker.
 // CompletedAt is the backend observation time, not the engine's cutover time.
 type Completion struct {
 	Phase       engine.Phase    `json:"phase"`
 	Message     string          `json:"message"`
-	Error       string          `json:"error"`
 	Progress    engine.Progress `json:"progress"`
 	CompletedAt time.Time       `json:"completedAt"`
 }
@@ -39,7 +38,7 @@ func (c Completion) observation() observation {
 		return observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The saved migration result could not be read"}}
 	}
 	return observation{
-		status: engine.Status{Phase: c.Phase, Message: c.Message, Error: c.Error, Progress: cloneProgress(c.Progress)},
+		status: engine.Status{Phase: c.Phase, Message: c.Message, Progress: cloneProgress(c.Progress)},
 		at:     c.CompletedAt,
 	}
 }
@@ -67,7 +66,7 @@ func (s *Service) refresh(ctx context.Context, record Record) (Record, observati
 
 func (s *Service) saveCompletion(ctx context.Context, id string, observed observation) (Record, error) {
 	completion := &Completion{
-		Phase: observed.status.Phase, Message: observed.status.Message, Error: observed.status.Error,
+		Phase: observed.status.Phase, Message: observed.status.Message,
 		Progress: cloneProgress(observed.status.Progress), CompletedAt: observed.at.UTC(),
 	}
 	if err := completion.validate(); err != nil {

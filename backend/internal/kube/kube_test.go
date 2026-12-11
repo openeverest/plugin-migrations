@@ -45,7 +45,7 @@ func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
 	}
 	last := record.CreatedAt.Add(time.Minute)
 	record.Completion = &migration.Completion{
-		Phase: engine.PhaseCompleted, Message: "Completed with notes", Error: "a retained warning",
+		Phase: engine.PhaseCompleted, Message: "Completed with notes",
 		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 7, LagSeconds: 3, LastReplicatedAt: &last},
 		CompletedAt: last.Add(time.Second),
 	}
@@ -65,6 +65,28 @@ func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
 	again, err := restarted.Get(ctx, record.ID)
 	if err != nil || !reflect.DeepEqual(again.Completion, record.Completion) {
 		t.Fatalf("read mutation leaked into storage: %+v, %v", again.Completion, err)
+	}
+
+	configMaps := client.CoreV1().ConfigMaps(testNamespace)
+	configMap, err = configMaps.Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := configMap.Data[recordKey]
+	if strings.Contains(raw, `"error":`) {
+		t.Fatalf("new completion included an error field: %s", raw)
+	}
+	older := strings.Replace(raw, `"completion":{`, `"completion":{"error":"older status error",`, 1)
+	if older == raw {
+		t.Fatal("could not construct the older completion fixture")
+	}
+	configMap.Data[recordKey] = older
+	if _, err := configMaps.Update(ctx, configMap, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(got.Completion, record.Completion) {
+		t.Fatalf("older completion = %+v, %v", got.Completion, err)
 	}
 }
 

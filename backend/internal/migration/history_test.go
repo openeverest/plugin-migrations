@@ -50,7 +50,7 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	restarted.now = func() time.Time { t.Fatal("completed history used the live clock"); return time.Time{} }
 	view, err := restarted.Get(ctx, "jwt", "mig-1")
 	if err != nil || view.Phase != engine.PhaseCompleted || view.Message != saved.Completion.Message ||
-		view.Error != saved.Completion.Error || !reflect.DeepEqual(view.Progress, saved.Completion.Progress) ||
+		view.Error != "" || !reflect.DeepEqual(view.Progress, saved.Completion.Progress) ||
 		view.ObservedAt == nil || !view.ObservedAt.Equal(saved.Completion.CompletedAt) ||
 		view.CompletedAt == nil || !view.CompletedAt.Equal(saved.Completion.CompletedAt) ||
 		!reflect.DeepEqual(view.AllowedActions, []Action{ActionDelete}) {

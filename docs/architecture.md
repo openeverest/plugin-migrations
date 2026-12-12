@@ -266,14 +266,14 @@ worker's PersistentVolumeClaim when the engine asks for a volume (`tidb-dm`). De
 record deletes the whole migration through Kubernetes garbage collection.
 Updates use `resourceVersion` optimistic concurrency.
 
-Records also support an optional `completion` snapshot containing `phase`,
-`message`, `progress` and `completedAt`. Only a completed observation
-can create the snapshot; the first committed result wins. `completedAt` is
-the backend's observation time, not an exact engine cutover timestamp.
+Records also support an optional `completion` snapshot containing `message`,
+`progress` and `completedAt`. The API reports valid snapshots as `completed`.
+Only a completed observation can create the snapshot, and the first committed
+result wins. `completedAt` records when the backend observed completion.
 Conflict retries merge onto the latest record without replacing concurrent
 start/cutover timestamps, and never recreate a deleted migration. Records
-without a completion and earlier snapshots with an extra `error` field remain
-compatible. Failure details are reported in live migration status.
+without a completion and earlier snapshots with extra `phase` or `error`
+fields remain compatible. Failure details are reported in live migration status.
 
 Active progress is not persisted. The reconciler polls active workers every few
 seconds and caches the latest `engine.Status` in memory. Once it observes

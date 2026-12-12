@@ -12,14 +12,13 @@ import (
 // Completion is the first durably observed successful result, independent of a worker.
 // CompletedAt is the backend observation time, not the engine's cutover time.
 type Completion struct {
-	Phase       engine.Phase    `json:"phase"`
 	Message     string          `json:"message"`
 	Progress    engine.Progress `json:"progress"`
 	CompletedAt time.Time       `json:"completedAt"`
 }
 
 func (c Completion) validate() error {
-	if c.Phase != engine.PhaseCompleted || c.CompletedAt.IsZero() {
+	if c.CompletedAt.IsZero() {
 		return errors.New("invalid migration completion snapshot")
 	}
 	return nil
@@ -38,7 +37,7 @@ func (c Completion) observation() observation {
 		return observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The saved migration result could not be read"}}
 	}
 	return observation{
-		status: engine.Status{Phase: c.Phase, Message: c.Message, Progress: cloneProgress(c.Progress)},
+		status: engine.Status{Phase: engine.PhaseCompleted, Message: c.Message, Progress: cloneProgress(c.Progress)},
 		at:     c.CompletedAt,
 	}
 }
@@ -65,8 +64,11 @@ func (s *Service) refresh(ctx context.Context, record Record) (Record, observati
 }
 
 func (s *Service) saveCompletion(ctx context.Context, id string, observed observation) (Record, error) {
+	if observed.status.Phase != engine.PhaseCompleted {
+		return Record{}, errors.New("cannot save completion for a migration that has not completed")
+	}
 	completion := &Completion{
-		Phase: observed.status.Phase, Message: observed.status.Message,
+		Message:  observed.status.Message,
 		Progress: cloneProgress(observed.status.Progress), CompletedAt: observed.at.UTC(),
 	}
 	if err := completion.validate(); err != nil {

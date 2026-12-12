@@ -45,7 +45,7 @@ func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
 	}
 	last := record.CreatedAt.Add(time.Minute)
 	record.Completion = &migration.Completion{
-		Phase: engine.PhaseCompleted, Message: "Completed with notes",
+		Message:     "Completed with notes",
 		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 7, LagSeconds: 3, LastReplicatedAt: &last},
 		CompletedAt: last.Add(time.Second),
 	}
@@ -73,10 +73,10 @@ func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw := configMap.Data[recordKey]
-	if strings.Contains(raw, `"error":`) {
-		t.Fatalf("new completion included an error field: %s", raw)
+	if strings.Contains(raw, `"phase":`) || strings.Contains(raw, `"error":`) {
+		t.Fatalf("new completion included a retired field: %s", raw)
 	}
-	older := strings.Replace(raw, `"completion":{`, `"completion":{"error":"older status error",`, 1)
+	older := strings.Replace(raw, `"completion":{`, `"completion":{"phase":"completed","error":"older status error",`, 1)
 	if older == raw {
 		t.Fatal("could not construct the older completion fixture")
 	}

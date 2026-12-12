@@ -43,7 +43,7 @@ func TestSaveCompletionKeepsFirstResultAndOwnsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Completion{Phase: engine.PhaseCompleted, Message: observed.status.Message,
+	want := Completion{Message: observed.status.Message,
 		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 8, LagSeconds: 4, LastReplicatedAt: &wantLast},
 		CompletedAt: observed.at}
 	if !reflect.DeepEqual(saved.Completion, &want) {
@@ -100,7 +100,7 @@ func TestSaveCompletionAdoptsConcurrentWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	observed := completedObservation()
-	winner := &Completion{Phase: engine.PhaseCompleted, Message: "first writer", CompletedAt: observed.at.Add(-time.Second)}
+	winner := &Completion{Message: "first writer", CompletedAt: observed.at.Add(-time.Second)}
 	calls := 0
 	h.service.store = updateInterceptStore{Store: h.store, update: func(ctx context.Context, record Record) (Record, error) {
 		calls++

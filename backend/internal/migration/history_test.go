@@ -100,7 +100,7 @@ func TestCreateRejectsReuseAcrossEngines(t *testing.T) {
 			_, err := h.store.Create(ctx, Record{
 				ID: "mig-earlier", Name: "earlier-run", Engine: test.existing,
 				Target:     Endpoint{Type: EndpointInstance, K8sCluster: "main", Namespace: "shop", Name: "orders"},
-				Completion: &Completion{Phase: engine.PhaseCompleted, CompletedAt: h.service.now()},
+				Completion: &Completion{CompletedAt: h.service.now()},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -268,7 +268,7 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	record, _ := h.store.Get(ctx, "mig-1")
-	record.Completion = &Completion{Phase: engine.PhaseCompleted}
+	record.Completion = &Completion{}
 	if _, err := h.store.Update(ctx, record); err != nil {
 		t.Fatal(err)
 	}

@@ -4,11 +4,13 @@ import (
 	"context"
 	"log"
 	"time"
+
+	"github.com/openeverest/plugin-migrations/backend/internal/engine"
+	"github.com/openeverest/plugin-migrations/backend/internal/engine/pcsm"
 )
 
-// Reconcile performs one pass: refresh every worker's cached status and start
-// migrations whose worker is up but idle, so a migration starts even when no
-// browser is open. It needs no user token: it only talks to workers.
+// Reconcile refreshes active migrations, starts idle workers, and retires
+// PCSM workers after their completed result is saved.
 func (s *Service) Reconcile(ctx context.Context) {
 	records, err := s.store.List(ctx)
 	if err != nil {
@@ -21,14 +23,7 @@ func (s *Service) Reconcile(ctx context.Context) {
 			return
 		}
 		live[record.ID] = struct{}{}
-		observed := s.observe(ctx, record)
-		if record.StartedAt == nil && observed.status.Idle {
-			if started, ok := s.start(ctx, record); ok {
-				record = started
-				observed = s.observe(ctx, record)
-			}
-		}
-		s.storeObservation(record.ID, observed)
+		s.reconcileRecord(ctx, record.ID)
 	}
 
 	s.cacheMu.Lock()
@@ -38,6 +33,36 @@ func (s *Service) Reconcile(ctx context.Context) {
 		}
 	}
 	s.cacheMu.Unlock()
+}
+
+func (s *Service) reconcileRecord(ctx context.Context, id string) {
+	record, err := s.store.Get(ctx, id)
+
+	if err != nil {
+		if KindOf(err) != KindNotFound {
+			log.Printf("migration %s: read record: %v", id, err)
+		}
+
+		return
+	}
+
+	record, observed, err := s.refresh(ctx, record)
+
+	if err == nil && record.StartedAt == nil && observed.status.Idle {
+		if started, ok := s.start(ctx, record); ok {
+			record, observed, err = s.refresh(ctx, started)
+		}
+	}
+
+	if err != nil {
+		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
+	} else if record.Engine == pcsm.ID && observed.status.Phase == engine.PhaseCompleted {
+		if err := s.workloads.DeleteDeployment(ctx, record); err != nil {
+			log.Printf("migration %s: retire worker Deployment: %v", id, err)
+		}
+	}
+
+	s.storeObservation(id, observed)
 }
 
 func (s *Service) start(ctx context.Context, record Record) (Record, bool) {
@@ -53,8 +78,13 @@ func (s *Service) start(ctx context.Context, record Record) (Record, bool) {
 		return record, false
 	}
 	now := s.now().UTC()
-	record.StartedAt = &now
-	updated, err := s.store.Update(ctx, record)
+	updated, err := s.updateRecord(ctx, record.ID, func(current *Record) bool {
+		if current.StartedAt != nil {
+			return false
+		}
+		current.StartedAt = &now
+		return true
+	})
 	if err != nil {
 		// The engine treats a repeated start as success, so the next pass retries safely.
 		log.Printf("migration %s: record start: %v", record.ID, err)

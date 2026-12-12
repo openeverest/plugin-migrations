@@ -266,11 +266,37 @@ worker's PersistentVolumeClaim when the engine asks for a volume (`tidb-dm`). De
 record deletes the whole migration through Kubernetes garbage collection.
 Updates use `resourceVersion` optimistic concurrency.
 
-Live progress is not persisted. The reconciler polls each worker every few
-seconds and caches the latest `engine.Status` in memory. After a restart the
-cache rebuilds within one poll. PCSM keeps its own durable checkpoints in the
-target cluster, so a worker restart resumes replication without the backend's
-help.
+Records also support an optional `completion` snapshot containing `message`,
+`progress` and `completedAt`. The API reports valid snapshots as `completed`.
+Only a completed observation can create the snapshot, and the first committed
+result wins. `completedAt` records when the backend observed completion.
+Conflict retries merge onto the latest record without replacing concurrent
+start/cutover timestamps, and never recreate a deleted migration. Records
+without a completion and earlier snapshots with extra `phase` or `error`
+fields remain compatible. Failure details are reported in live migration status.
+
+Active progress is not persisted. The reconciler polls active workers every few
+seconds and caches the latest `engine.Status` in memory. Once it observes
+`completed`, it saves the final result before caching it as history. Detail
+reads and action responses can also capture completion. Completed list/detail
+views prefer the saved result over cached or live status, including after a
+backend restart or when the worker's engine is no longer enabled. Existing
+endpoint access checks still apply. Invalid saved results are shown as unknown
+without starting or querying the worker.
+
+A failed completion write is retried on a later observation; it is not cached
+as durable history. If a cutover command was already accepted, an observation
+save failure does not replay the command or report that it was rejected.
+The response explains that the command was accepted and the result needs to
+be refreshed.
+
+Once a PCSM result is saved, the reconciler requests cascading deletion of the
+worker Deployment and retries if the request fails. The ConfigMap owns the
+other migration resources until the user deletes the record. For other
+engines, deleting the migration stops the worker after its engine cleanup.
+A completed PCSM record can stay in history when another PCSM migration starts
+against the same target. During replication, PCSM keeps durable checkpoints in
+the target cluster and can resume after a restart.
 
 `migration.Store` is an interface, so a Migration CRD and controller can replace
 it later (for GitOps) without changing the domain service.
@@ -298,9 +324,8 @@ it later (for GitOps) without changing the domain service.
       bundle key in `spec.tls.ca.secretKeyRef`, with its ServiceAccount,
       because the API never returns credentials. Secret names come from the
       storage, never from the request.
-   4. Reject a target that already has a migration record, whatever its phase,
-      or a worker pod still shutting down (see §11, "One migration per
-      target"). Users delete the previous migration first.
+   4. Check for existing migration records and workloads for this target
+      (see §11, "One migration per target").
    5. `engine.Prepare`, then create the ConfigMap and the owned Secret,
       Deployment and Service. Engines can add a one-shot **bootstrap** Job;
       the Deployment then starts at zero replicas and the reconciler scales it
@@ -312,8 +337,12 @@ it later (for GitOps) without changing the domain service.
    Deployment is available and get the worker status. If the record was never
    started and the worker reports `idle`, call `Start(options)` and stamp
    `startedAt`. The migration therefore starts even when the browser is closed.
+   Persist an observed completed result, then delete the Deployment for PCSM.
+   Records with a saved result no longer query or synchronize their worker for
+   status.
 3. **Act** (`pause`/`resume`/`cutover`): check the caller's access, check the
-   action is allowed for the live phase, then call the controller.
+   action is allowed for the live phase, then call the controller. A saved
+   final result rejects these actions without contacting the worker.
 4. **Delete**: if the engine's controller is a `Teardowner` and the migration
    was started, call `Teardown` first (PostgreSQL: drop the subscription, the
    source slot and publication, and the heartbeat tables; MySQL: remove the
@@ -463,7 +492,12 @@ cleanup; the UI offers it as **Delete anyway** after a failed delete.
 Phases: `provisioning`, `starting`, `full-load`, `catching-up`, `replicating`,
 `paused`, `finalizing`, `completed`, `failed`, `unknown`.
 `startedAt`, `observedAt` and `progress.lastReplicatedAt` may be omitted when
-unknown. `source.display` is set only for external sources. Migrations of
+unknown. A saved completed result also exposes `completedAt`: the backend's
+first recorded completion observation, not the database's exact cutover time.
+For this result, `observedAt` stays at the saved observation rather than the
+time of each history read. Older records can omit `completedAt`. The details
+view shows it as **Completion recorded** when present.
+`source.display` is set only for external sources. Migrations of
 engines that use a backup storage include `"backupStorage": { "namespace",
 "name" }`.
 
@@ -766,10 +800,12 @@ them through dm-master's HTTP gateway (`dmctl` only for the precheck):
 4. **RBAC for actions.** OpenEverest has no plugin-facing "can update instance"
    check. v0.1 uses `read-connection` as the gate for mutations.
 5. **One migration per target.** PCSM keeps a single lease and checkpoint per
-   target, and `pcsm reset` is only safe while no worker runs against it. A
-   completed migration's worker keeps running until its record is deleted, so
-   the backend rejects a new migration while the target has any migration
-   record or a worker pod that is still shutting down.
+   target, and `pcsm reset` requires all previous workers to stop. A new PCSM
+   migration can pass existing PCSM records with a valid saved completion.
+   All other matching records reserve the target. Before admitting any new
+   migration, the backend checks for worker Deployments, ReplicaSets,
+   unfinished bootstrap Jobs, and nonterminal Pods for the target, including
+   workloads still being removed after their record was deleted.
 6. **PostgreSQL WAL retention.** The source slot retains WAL while a migration
    runs or is paused. Delete tears it down; a forced delete leaves it for the
    user. A status warning or a `max_slot_wal_keep_size` check would help.

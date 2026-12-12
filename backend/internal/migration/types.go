@@ -56,8 +56,11 @@ type Record struct {
 	CreatedAt          time.Time       `json:"createdAt"`
 	StartedAt          *time.Time      `json:"startedAt,omitempty"`
 	CutoverRequestedAt *time.Time      `json:"cutoverRequestedAt,omitempty"`
+	Completion         *Completion     `json:"completion,omitempty"`
 	// BackupStorage is the staging storage of engines that require one.
 	BackupStorage *BackupStorageRef `json:"backupStorage,omitempty"`
+	// UID identifies the record that owns its Kubernetes worker objects.
+	UID string `json:"-"`
 	// ResourceVersion enables optimistic concurrency; it is not serialized.
 	ResourceVersion string `json:"-"`
 }
@@ -84,10 +87,12 @@ type Workloads interface {
 	Apply(ctx context.Context, record Record, worker engine.WorkerSpec) error
 	// Sync advances the worker rollout (bootstrap, then worker) and reports it.
 	Sync(ctx context.Context, id string) (WorkerState, error)
+	// DeleteDeployment requests cascading deletion of the completed worker.
+	DeleteDeployment(ctx context.Context, record Record) error
 	BaseURL(id string, port int32) string
-	// TargetHasWorkers reports pods still running against the target, including
-	// those of deleted migrations that are shutting down.
-	TargetHasWorkers(ctx context.Context, target everest.InstanceRef) (bool, error)
+	// TargetHasWorkloads checks for Pods and controllers that can still run
+	// against the target, including those of deleted migrations.
+	TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error)
 }
 
 // WorkerState describes the worker's rollout, independent of migration progress.
@@ -157,6 +162,7 @@ type View struct {
 	BackupStorage  *BackupStorageRef `json:"backupStorage,omitempty"`
 	CreatedAt      time.Time         `json:"createdAt"`
 	StartedAt      *time.Time        `json:"startedAt,omitempty"`
+	CompletedAt    *time.Time        `json:"completedAt,omitempty"`
 	Phase          engine.Phase      `json:"phase"`
 	Message        string            `json:"message"`
 	Error          string            `json:"error"`
@@ -193,6 +199,10 @@ func newView(record Record, observed observation) View {
 	if !observed.at.IsZero() {
 		at := observed.at
 		view.ObservedAt = &at
+	}
+	if record.Completion != nil && record.Completion.validate() == nil {
+		at := record.Completion.CompletedAt
+		view.CompletedAt = &at
 	}
 	return view
 }

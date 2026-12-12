@@ -11,6 +11,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -272,6 +273,9 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 	if err != nil {
 		return migration.WorkerState{}, err
 	}
+	if deployment.DeletionTimestamp != nil {
+		return migration.WorkerState{Message: "The migration worker is shutting down"}, nil
+	}
 	if deployment.Spec.Replicas != nil && *deployment.Spec.Replicas == 0 {
 		job, err := w.client.BatchV1().Jobs(w.namespace).Get(ctx, id+bootstrapSuffix, metav1.GetOptions{})
 		if err != nil {
@@ -295,14 +299,69 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 	return migration.WorkerState{Message: "Waiting for the migration worker to become available"}, nil
 }
 
-// TargetHasWorkers reports whether any worker or bootstrap pod for the target
-// still runs, including pods of deleted migrations that are shutting down.
-func (w *Workloads) TargetHasWorkers(ctx context.Context, target everest.InstanceRef) (bool, error) {
+// DeleteDeployment stops the worker by deleting its Deployment and dependents.
+// The record and its other owned resources remain available as history.
+func (w *Workloads) DeleteDeployment(ctx context.Context, record migration.Record) error {
+	deployments := w.client.AppsV1().Deployments(w.namespace)
+	deployment, err := deployments.Get(ctx, record.ID, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get worker Deployment: %w", err)
+	}
+	owner := metav1.GetControllerOf(deployment)
+	if owner == nil || owner.APIVersion != "v1" || owner.Kind != "ConfigMap" ||
+		owner.Name != record.ID || string(owner.UID) != record.UID {
+		return fmt.Errorf("worker Deployment %s is not owned by the migration record", record.ID)
+	}
+	if deployment.DeletionTimestamp != nil {
+		return nil
+	}
+	err = deployments.Delete(ctx, deployment.Name, metav1.DeleteOptions{
+		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
+		Preconditions:     &metav1.Preconditions{UID: &deployment.UID},
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete worker Deployment: %w", err)
+	}
+	return nil
+}
+
+// TargetHasWorkloads reports whether a prior migration can still run a worker
+// or bootstrap pod against the target, including during garbage collection.
+func (w *Workloads) TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error) {
 	selector := labels.SelectorFromSet(labels.Set{
 		labelManagedBy: managedByValue,
 		labelTarget:    targetLabelValue(target.K8sCluster, target.Namespace, target.Name),
 	})
-	pods, err := w.client.CoreV1().Pods(w.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	options := metav1.ListOptions{LabelSelector: selector.String()}
+	// Check controllers before their Pods so a gap between Pods cannot
+	// release a target while a controller can still create a replacement.
+	deployments, err := w.client.AppsV1().Deployments(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list worker Deployments: %w", err)
+	}
+	if len(deployments.Items) > 0 {
+		return true, nil
+	}
+	replicaSets, err := w.client.AppsV1().ReplicaSets(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list worker ReplicaSets: %w", err)
+	}
+	if len(replicaSets.Items) > 0 {
+		return true, nil
+	}
+	jobs, err := w.client.BatchV1().Jobs(w.namespace).List(ctx, options)
+	if err != nil {
+		return false, fmt.Errorf("list bootstrap Jobs: %w", err)
+	}
+	for _, job := range jobs.Items {
+		if !jobCondition(&job, batchv1.JobComplete) && !jobCondition(&job, batchv1.JobFailed) {
+			return true, nil
+		}
+	}
+	pods, err := w.client.CoreV1().Pods(w.namespace).List(ctx, options)
 	if err != nil {
 		return false, fmt.Errorf("list worker pods: %w", err)
 	}

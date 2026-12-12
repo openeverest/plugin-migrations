@@ -3,13 +3,21 @@ package kube
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
 	"github.com/openeverest/plugin-migrations/backend/internal/everest"
@@ -18,6 +26,69 @@ import (
 )
 
 const testNamespace = "everest-system"
+
+func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
+	ctx := context.Background()
+	client := kubetest.NewVersionedClient()
+	store := NewStore(client, testNamespace)
+	record, err := store.Create(ctx, testRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	configMap, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil || strings.Contains(configMap.Data[recordKey], `"completion"`) {
+		t.Fatalf("legacy record gained a completion field: %+v, %v", configMap, err)
+	}
+	legacy, err := store.Get(ctx, record.ID)
+	if err != nil || legacy.Completion != nil {
+		t.Fatalf("legacy read = %+v, %v", legacy, err)
+	}
+	last := record.CreatedAt.Add(time.Minute)
+	record.Completion = &migration.Completion{
+		Message:     "Completed with notes",
+		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 7, LagSeconds: 3, LastReplicatedAt: &last},
+		CompletedAt: last.Add(time.Second),
+	}
+	if _, err := store.Update(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewStore(client, testNamespace)
+	got, err := restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(got.Completion, record.Completion) {
+		t.Fatalf("persisted completion = %+v, %v", got.Completion, err)
+	}
+	records, err := restarted.List(ctx)
+	if err != nil || len(records) != 1 || !reflect.DeepEqual(records[0].Completion, record.Completion) {
+		t.Fatalf("list = %+v, %v", records, err)
+	}
+	*got.Completion.Progress.LastReplicatedAt = last.Add(time.Hour)
+	again, err := restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(again.Completion, record.Completion) {
+		t.Fatalf("read mutation leaked into storage: %+v, %v", again.Completion, err)
+	}
+
+	configMaps := client.CoreV1().ConfigMaps(testNamespace)
+	configMap, err = configMaps.Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := configMap.Data[recordKey]
+	if strings.Contains(raw, `"phase":`) || strings.Contains(raw, `"error":`) {
+		t.Fatalf("new completion included a retired field: %s", raw)
+	}
+	older := strings.Replace(raw, `"completion":{`, `"completion":{"phase":"completed","error":"older status error",`, 1)
+	if older == raw {
+		t.Fatal("could not construct the older completion fixture")
+	}
+	configMap.Data[recordKey] = older
+	if _, err := configMaps.Update(ctx, configMap, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(got.Completion, record.Completion) {
+		t.Fatalf("older completion = %+v, %v", got.Completion, err)
+	}
+}
 
 func testRecord() migration.Record {
 	return migration.Record{
@@ -293,7 +364,60 @@ func TestWorkloadsBootstrapGatesWorker(t *testing.T) {
 	}
 }
 
-func TestTargetHasWorkers(t *testing.T) {
+func TestDeleteWorkerDeployment(t *testing.T) {
+	ctx := context.Background()
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: "mig-abc", Namespace: testNamespace, UID: "record-uid",
+		Labels: map[string]string{labelManagedBy: managedByValue},
+	}, Data: map[string]string{recordKey: `{"id":"mig-abc"}`}}
+	deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: record.Name, Namespace: testNamespace, UID: "deployment-uid",
+		OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "v1", Kind: "ConfigMap", Name: record.Name, UID: record.UID, Controller: ptr.To(true)},
+		},
+	}}
+	client := fake.NewSimpleClientset(record, deployment)
+	stored, err := NewStore(client, testNamespace).Get(ctx, record.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
+	stale := stored
+	stale.UID = "old-record-uid"
+	if err := workloads.DeleteDeployment(ctx, stale); err == nil {
+		t.Fatal("accepted deletion with a stale record UID")
+	}
+
+	client.ClearActions()
+	for range 2 {
+		if err := workloads.DeleteDeployment(ctx, stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.AppsV1().Deployments(testNamespace).Get(ctx, deployment.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("worker Deployment still exists: %v", err)
+	}
+	if _, err := NewStore(client, testNamespace).Get(ctx, record.Name); err != nil {
+		t.Fatalf("migration record was removed: %v", err)
+	}
+	deletes := 0
+	for _, action := range client.Actions() {
+		if !action.Matches("delete", "deployments") {
+			continue
+		}
+		deletes++
+		options := action.(k8stesting.DeleteAction).GetDeleteOptions()
+		if ptr.Deref(options.PropagationPolicy, "") != metav1.DeletePropagationForeground ||
+			options.Preconditions == nil || ptr.Deref(options.Preconditions.UID, "") != deployment.UID {
+			t.Fatalf("delete options = %+v", options)
+		}
+	}
+	if deletes != 1 {
+		t.Fatalf("Deployment deletes = %d, want 1", deletes)
+	}
+}
+
+func TestTargetHasWorkloads(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	record, err := NewStore(client, testNamespace).Create(ctx, testRecord())
@@ -318,16 +442,54 @@ func TestTargetHasWorkers(t *testing.T) {
 		}
 	}
 	busy := func(ref everest.InstanceRef) bool {
-		got, err := workloads.TargetHasWorkers(ctx, ref)
+		got, err := workloads.TargetHasWorkloads(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
 
+	if err := NewStore(client, testNamespace).Delete(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) || busy(other) {
+		t.Fatal("a Deployment without Pods must reserve only its own target")
+	}
+	if err := client.AppsV1().Deployments(testNamespace).Delete(ctx, deployment.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Conditions = nil
+	if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("an unfinished bootstrap Job without Pods must block the target")
+	}
 	addPod("bootstrap", job.Spec.Template.Labels, corev1.PodSucceeded)
-	if busy(target) {
-		t.Fatal("a finished bootstrap pod must not block the target")
+	for _, condition := range []batchv1.JobConditionType{batchv1.JobComplete, batchv1.JobFailed} {
+		job.Status.Conditions = []batchv1.JobCondition{{Type: condition, Status: corev1.ConditionTrue}}
+		if _, err := client.BatchV1().Jobs(testNamespace).UpdateStatus(ctx, job, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if busy(target) {
+			t.Fatalf("a %s bootstrap Job and its terminal Pod must release the target", condition)
+		}
+	}
+
+	replicaSets := client.AppsV1().ReplicaSets(testNamespace)
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: testNamespace, Labels: deployment.Spec.Template.Labels}}
+	if _, err := replicaSets.Create(ctx, rs, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("a remaining ReplicaSet without Pods must block the target")
+	}
+	if err := replicaSets.Delete(ctx, rs.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
 	}
 	addPod("worker", deployment.Spec.Template.Labels, corev1.PodRunning)
 	if !busy(target) {
@@ -335,6 +497,29 @@ func TestTargetHasWorkers(t *testing.T) {
 	}
 	if busy(other) {
 		t.Fatal("a worker must not block other targets")
+	}
+	pods := client.CoreV1().Pods(testNamespace)
+	pod, err := pods.Get(ctx, "worker", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	if _, err := pods.Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !busy(target) {
+		t.Fatal("a terminating worker Pod must block its target until it exits")
+	}
+	if err := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	listErr := errors.New("cannot list replica sets")
+	client.PrependReactor("list", "replicasets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, listErr
+	})
+	if _, err := workloads.TargetHasWorkloads(ctx, target); !errors.Is(err, listErr) {
+		t.Fatalf("list error = %v, want %v", err, listErr)
 	}
 }
 

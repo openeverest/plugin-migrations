@@ -52,8 +52,13 @@ Browser ─▶ OpenEverest proxy ─▶ plugin backend ─▶ OpenEverest API (y
    leave replication state behind (PostgreSQL) clean it up first.
 
 The backend has no database. Migration records are ConfigMaps, so migrations
-survive backend restarts and upgrades. Worker progress is checkpointed by the
-engine itself (PCSM stores checkpoints in the target cluster; PostgreSQL keeps
+survive backend restarts and upgrades. Completed results are saved in those
+records and remain readable after a backend restart without querying the
+worker; active progress is refreshed from workers. The details view shows
+**Completion recorded**, the time the backend first observed the saved result.
+The backend deletes a PCSM worker Deployment after saving completion. For other
+engines, deleting the migration removes its worker. Worker progress is
+checkpointed by the engine itself (PCSM stores checkpoints in the target cluster; PostgreSQL keeps
 the replication state in the target's subscription and the source's slot;
 MySQL and MariaDB keep it in the target's replication channel and GTID
 position; DM keeps its checkpoints in TiDB and its own state on the worker's
@@ -181,8 +186,11 @@ Then open **Migrations** in the OpenEverest sidebar.
 - OpenEverest 2.0.0-alpha.1 or later.
 - External sources must be reachable from worker pods in the workload
   namespace.
-- Each target instance can have only one migration at a time, even a
-  completed one: delete the previous migration before starting a new one.
+- Each target instance can have only one active migration. A new PCSM
+  migration can reuse a target once the previous PCSM migration has saved its
+  completion and its worker has shut down. Completed PCSM history stays
+  visible. In other cases, delete the previous migration before starting a new
+  one.
 - The target's connection user (PSMDB `databaseAdmin`) must have the
   privileges PCSM needs. Sharded targets are not validated yet; see the open
   questions in [docs/architecture.md](docs/architecture.md) (§11).

@@ -47,6 +47,7 @@ export function parseMigration(value: unknown): Migration | undefined {
   const target = parseEndpointRef(value.target);
   if (!id || !name || !engine || createdAt === undefined || !source || !target) return undefined;
   const startedAt = readString(value, 'startedAt');
+  const completedAt = readString(value, 'completedAt');
   const observedAt = readString(value, 'observedAt');
   const storage = readRecord(value, 'backupStorage');
   const storageName = storage && readString(storage, 'name');
@@ -62,6 +63,7 @@ export function parseMigration(value: unknown): Migration | undefined {
     ...(backupStorage ? { backupStorage } : {}),
     createdAt,
     ...(startedAt ? { startedAt } : {}),
+    ...(completedAt ? { completedAt } : {}),
     // A phase newer than this UI is shown as unknown rather than dropping the migration.
     phase: isMigrationPhase(value.phase) ? value.phase : 'unknown',
     message: readString(value, 'message') ?? '',

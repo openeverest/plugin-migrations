@@ -37,6 +37,15 @@ describe('migrations API', () => {
     initHostApi(fetchMock);
   });
 
+  it('preserves saved completion timestamps in detail and list responses', async () => {
+    const completedAt = '2026-12-10T12:05:00Z';
+    const completed = { ...CONTRACT_MIGRATION, phase: 'completed', completedAt };
+    fetchMock.mockResolvedValueOnce(jsonResponse(completed));
+    expect((await getMigration(completed.id)).completedAt).toBe(completedAt);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ migrations: [completed] }));
+    expect((await listMigrations())[0].completedAt).toBe(completedAt);
+  });
+
   it('parses the contract Migration shape', async () => {
     fetchMock.mockResolvedValue(jsonResponse(CONTRACT_MIGRATION));
     const migration = await getMigration('mig-7f3k2p9q');
@@ -50,6 +59,7 @@ describe('migrations API', () => {
       allowedActions: ['delete'],
     });
     expect(migration.progress.lastReplicatedAt).toBeUndefined();
+    expect(migration.completedAt).toBeUndefined();
   });
 
   it('tolerates omitted optional fields and unknown phases/actions', async () => {

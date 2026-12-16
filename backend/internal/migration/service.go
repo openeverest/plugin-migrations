@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
+	"github.com/openeverest/plugin-migrations/backend/internal/engine/pcsm"
 	"github.com/openeverest/plugin-migrations/backend/internal/everest"
 )
 
@@ -141,7 +142,7 @@ func (s *Service) Create(ctx context.Context, token string, request CreateReques
 
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
-	if err := s.ensureTargetIsFree(ctx, target); err != nil {
+	if err := s.ensureTargetIsFree(ctx, target, request.Engine); err != nil {
 		return View{}, err
 	}
 
@@ -371,20 +372,25 @@ func (s *Service) readStorageCA(ctx context.Context, ref BackupStorageRef, secre
 	return string(data[secretKey.Key]), nil
 }
 
-// ensureTargetIsFree allows one migration per target, completed or not. PCSM
-// keeps a single lease and checkpoint per target, and a still-running worker
-// of an earlier migration would undo the new migration's state reset.
-func (s *Service) ensureTargetIsFree(ctx context.Context, target Endpoint) error {
+// A new PCSM run can keep completed PCSM records once the old workloads are
+// gone. The new bootstrap resets the shared lease and checkpoints in the target.
+func (s *Service) ensureTargetIsFree(ctx context.Context, target Endpoint, engineID string) error {
 	records, err := s.store.List(ctx)
 	if err != nil {
 		return err
 	}
+	ref := target.instanceRef()
 	for _, record := range records {
-		if record.Target.instanceRef() == target.instanceRef() {
-			return newError(KindConflict, fmt.Sprintf("target instance already has a migration (%s); delete it before starting a new one", record.Name))
+		if record.Target.instanceRef() != ref {
+			continue
 		}
+		if engineID == pcsm.ID && record.Engine == pcsm.ID &&
+			record.Completion != nil && record.Completion.validate() == nil {
+			continue
+		}
+		return newError(KindConflict, fmt.Sprintf("target instance already has a migration (%s); delete it before starting a new one", record.Name))
 	}
-	busy, err := s.workloads.TargetHasWorkers(ctx, target.instanceRef())
+	busy, err := s.workloads.TargetHasWorkloads(ctx, ref)
 	if err != nil {
 		return err
 	}
@@ -448,7 +454,7 @@ func (s *Service) authorizeMutation(ctx context.Context, token string, record Re
 	return nil
 }
 
-// Get returns one migration with a live status.
+// Get returns live status, or the durable result of a completed migration.
 func (s *Service) Get(ctx context.Context, token, id string) (View, error) {
 	record, err := s.store.Get(ctx, id)
 	if err != nil {
@@ -457,7 +463,10 @@ func (s *Service) Get(ctx context.Context, token, id string) (View, error) {
 	if err := s.authorizeView(record, func(ref everest.InstanceRef) error { return s.everest.CheckAccess(ctx, token, ref) }); err != nil {
 		return View{}, hideForbidden(err)
 	}
-	observed := s.observe(ctx, record)
+	record, observed, err := s.refresh(ctx, record)
+	if err != nil {
+		return View{}, err
+	}
 	s.storeObservation(id, observed)
 	return newView(record, observed), nil
 }
@@ -482,12 +491,18 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	if err := s.authorizeMutation(ctx, token, record); err != nil {
 		return View{}, hideForbidden(err)
 	}
+	if record.Completion != nil {
+		return View{}, newError(KindConflict, "cannot act on a migration with a saved final result")
+	}
 	registration, ok := s.registry.Lookup(record.Engine)
 	if !ok {
 		return View{}, newError(KindUnavailable, "the migration's engine is no longer enabled")
 	}
 
-	current := s.observe(ctx, record)
+	record, current, err := s.refresh(ctx, record)
+	if err != nil {
+		return View{}, err
+	}
 	if !slices.Contains(allowedActions(current), action) {
 		return View{}, newError(KindConflict, fmt.Sprintf("cannot %s a migration in phase %s", action, current.status.Phase))
 	}
@@ -507,14 +522,26 @@ func (s *Service) Act(ctx context.Context, token, id string, action Action) (Vie
 	}
 	if action == ActionCutover {
 		now := s.now().UTC()
-		record.CutoverRequestedAt = &now
-		if updated, err := s.store.Update(ctx, record); err == nil {
+		if updated, err := s.updateRecord(ctx, id, func(current *Record) bool {
+			current.CutoverRequestedAt = &now
+			return true
+		}); err == nil {
 			record = updated
 		} else {
 			log.Printf("migration %s: record cutover request: %v", id, err)
 		}
 	}
-	observed := s.observe(ctx, record)
+	refreshed, observed, err := s.refresh(ctx, record)
+	if err != nil {
+		// The worker already accepted the command; a later observation must not
+		// turn its persistence failure into a failed action or replay the RPC.
+		observed = observation{status: engine.Status{
+			Phase: engine.PhaseUnknown, Error: err.Error(),
+			Message: fmt.Sprintf("The %s request was accepted. Refresh the migration to read its final result.", action),
+		}, at: s.now().UTC()}
+	} else {
+		record = refreshed
+	}
 	s.storeObservation(id, observed)
 	return newView(record, observed), nil
 }
@@ -605,9 +632,13 @@ func (s *Service) hasScopedTarget(id string) bool {
 	return ok && cleanupEngine.(engine.TargetCredentialProvisioner).TargetCredentialsEnabled()
 }
 
-// teardown skips workers for engines that neither started nor provisioned
-// target-scoped credentials.
+// teardown skips completed PCSM workers, which can already be retired, and
+// workers that neither started nor provisioned target-scoped credentials.
 func (s *Service) teardown(ctx context.Context, record Record) error {
+	if record.Engine == pcsm.ID && record.Completion != nil && record.Completion.validate() == nil {
+		return nil
+	}
+
 	cleanupEngine, ok := s.cleanupEngine(record.Engine)
 	if !ok {
 		return nil
@@ -669,6 +700,9 @@ func (s *Service) observe(ctx context.Context, record Record) observation {
 	if err != nil {
 		return observation{status: engine.Status{Phase: notReadyPhase, Error: err.Error()}, at: now}
 	}
+	if status.Phase == engine.PhaseCompleted {
+		now = s.now().UTC()
+	}
 	return observation{status: status, at: now, workerReady: true, canPause: registration.Engine.Describe().CanPause}
 }
 
@@ -679,6 +713,9 @@ func (s *Service) storeObservation(id string, observed observation) {
 }
 
 func (s *Service) cachedObservation(record Record) observation {
+	if record.Completion != nil {
+		return record.Completion.observation()
+	}
 	s.cacheMu.RLock()
 	observed, ok := s.cache[record.ID]
 	s.cacheMu.RUnlock()

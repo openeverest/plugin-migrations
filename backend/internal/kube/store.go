@@ -70,6 +70,7 @@ func fromConfigMap(configMap *corev1.ConfigMap) (migration.Record, error) {
 	if record.ID != configMap.Name {
 		return migration.Record{}, fmt.Errorf("migration record %s has mismatched id", configMap.Name)
 	}
+	record.UID = string(configMap.UID)
 	record.ResourceVersion = configMap.ResourceVersion
 	return record, nil
 }

@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -37,25 +38,71 @@ func TestSaveCompletionKeepsFirstResultAndOwnsProgress(t *testing.T) {
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
 		t.Fatal(err)
 	}
+	original, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	observed := completedObservation()
+	observed.status.Warnings = []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed", Details: json.RawMessage(`{"indexName":"unique_idx"}`)}}
 	wantLast := *observed.status.Progress.LastReplicatedAt
-	saved, err := h.service.saveCompletion(ctx, "mig-1", observed)
+	saved, err := h.service.saveCompletion(ctx, original, observed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Completion{Message: observed.status.Message,
 		Progress:    engine.Progress{BytesTotal: 100, BytesCopied: 100, EventsApplied: 8, LagSeconds: 4, LastReplicatedAt: &wantLast},
-		CompletedAt: observed.at}
+		CompletedAt: observed.at,
+		Warnings:    []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed", Details: json.RawMessage(`{"indexName":"unique_idx"}`)}},
+	}
 	if !reflect.DeepEqual(saved.Completion, &want) {
 		t.Fatalf("completion = %+v, want %+v", saved.Completion, want)
 	}
 	*observed.status.Progress.LastReplicatedAt = observed.at.Add(time.Hour)
 	*saved.Completion.Progress.LastReplicatedAt = observed.at.Add(2 * time.Hour)
+	observed.status.Warnings[0].Details[0] = 'x'
+	saved.Completion.Warnings[0].Details[0] = 'x'
 	observed.at = observed.at.Add(3 * time.Hour)
 	observed.status.Message = "a later observation"
-	again, err := h.service.saveCompletion(ctx, "mig-1", observed)
+	again, err := h.service.saveCompletion(ctx, original, observed)
 	if err != nil || !reflect.DeepEqual(again.Completion, &want) || again.ResourceVersion != saved.ResourceVersion {
 		t.Fatalf("first result changed: %+v, %v", again.Completion, err)
+	}
+}
+
+func TestCompletionRetryCannotWriteToReplacementRecord(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	first, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := completedObservation()
+	observed.status.Warnings = []engine.Warning{{Code: "unsuccessfulIndex", Message: "original report"}}
+	h.controller.status = observed.status
+	h.service.store = updateInterceptStore{Store: h.store, update: func(context.Context, Record) (Record, error) {
+		return Record{}, errors.New("failed write")
+	}}
+	if _, err := h.service.Get(ctx, "jwt", first.ID); KindOf(err) != KindUnavailable {
+		t.Fatalf("expected a failed write, got %v", err)
+	}
+	h.service.store = h.store
+	if err := h.store.Delete(ctx, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := h.store.Create(ctx, Record{ID: first.ID, Engine: first.Engine, Target: first.Target})
+	if err != nil || replacement.UID == first.UID {
+		t.Fatalf("replace migration: %+v, %v", replacement, err)
+	}
+	if _, _, err := h.service.refresh(ctx, first); KindOf(err) != KindNotFound {
+		t.Fatalf("stale retry reached replacement migration: %v", err)
+	}
+	h.controller.status = engine.Status{Phase: engine.PhaseReplicating}
+	view, err := h.service.Get(ctx, "jwt", replacement.ID)
+	if err != nil || view.Phase != engine.PhaseReplicating || len(view.Warnings) != 0 {
+		t.Fatalf("replacement inherited previous result: %+v, %v", view, err)
 	}
 }
 
@@ -63,6 +110,10 @@ func TestSaveCompletionRetriesWithoutLosingLifecycleTimestamps(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	original, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
 		t.Fatal(err)
 	}
 	observed := completedObservation()
@@ -79,10 +130,18 @@ func TestSaveCompletionRetriesWithoutLosingLifecycleTimestamps(t *testing.T) {
 		}
 		return h.store.Update(ctx, record)
 	}}
-	saved, err := h.service.saveCompletion(ctx, "mig-1", observed)
+	saved, err := h.service.saveCompletion(ctx, original, observed)
 	if err != nil || calls != 2 || saved.StartedAt == nil || !saved.StartedAt.Equal(started) ||
 		saved.CutoverRequestedAt == nil || !saved.CutoverRequestedAt.Equal(cutover) || !saved.Completion.CompletedAt.Equal(observed.at) {
 		t.Fatalf("save after conflict = %+v, calls %d, %v", saved, calls, err)
+	}
+	encoded, err := json.Marshal(saved.Completion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var completionFields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &completionFields); err != nil || string(completionFields["warnings"]) != "[]" {
+		t.Fatalf("completion without warnings: %s, %v", encoded, err)
 	}
 	updated, err := h.service.updateRecord(ctx, "mig-1", func(record *Record) bool {
 		record.CutoverRequestedAt = &started
@@ -99,6 +158,10 @@ func TestSaveCompletionAdoptsConcurrentWinner(t *testing.T) {
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
 		t.Fatal(err)
 	}
+	original, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	observed := completedObservation()
 	winner := &Completion{Message: "first writer", CompletedAt: observed.at.Add(-time.Second)}
 	calls := 0
@@ -111,9 +174,13 @@ func TestSaveCompletionAdoptsConcurrentWinner(t *testing.T) {
 		}
 		return h.store.Update(ctx, record)
 	}}
-	saved, err := h.service.saveCompletion(ctx, "mig-1", observed)
+	saved, err := h.service.saveCompletion(ctx, original, observed)
 	if err != nil || calls != 1 || !reflect.DeepEqual(saved.Completion, winner) {
 		t.Fatalf("concurrent result = %+v, calls %d, %v", saved.Completion, calls, err)
+	}
+	view := newView(saved, saved.Completion.observation())
+	if view.Warnings == nil || len(view.Warnings) != 0 {
+		t.Fatalf("expected an empty warnings array for a legacy result, got %#v", view.Warnings)
 	}
 }
 
@@ -123,13 +190,17 @@ func TestSaveCompletionReadsBackLostAcknowledgment(t *testing.T) {
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
 		t.Fatal(err)
 	}
+	original, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.service.store = updateInterceptStore{Store: h.store, update: func(ctx context.Context, record Record) (Record, error) {
 		if _, err := h.store.Update(ctx, record); err != nil {
 			t.Fatal(err)
 		}
 		return Record{}, errors.New("response lost")
 	}}
-	saved, err := h.service.saveCompletion(ctx, "mig-1", completedObservation())
+	saved, err := h.service.saveCompletion(ctx, original, completedObservation())
 	if err != nil || saved.Completion == nil {
 		t.Fatalf("committed result was not recovered: %+v, %v", saved, err)
 	}
@@ -141,6 +212,10 @@ func TestSaveCompletionFailures(t *testing.T) {
 			h := newHarness(t)
 			ctx := context.Background()
 			if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+				t.Fatal(err)
+			}
+			original, err := h.store.Get(ctx, "mig-1")
+			if err != nil {
 				t.Fatal(err)
 			}
 			observed := completedObservation()
@@ -173,7 +248,7 @@ func TestSaveCompletionFailures(t *testing.T) {
 				cancel()
 				ctx = canceled
 			}
-			if _, err := h.service.saveCompletion(ctx, "mig-1", observed); err == nil {
+			if _, err := h.service.saveCompletion(ctx, original, observed); err == nil {
 				t.Fatal("save succeeded")
 			} else if scenario == "write failure" && !errors.Is(err, failure) {
 				t.Fatalf("error = %v", err)

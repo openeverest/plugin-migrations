@@ -12,6 +12,18 @@ import (
 // Reconcile refreshes active migrations, starts idle workers, and retires
 // PCSM workers after their completed result is saved.
 func (s *Service) Reconcile(ctx context.Context) {
+	// Only prune reports that existed before List. A detail request may
+	// observe a new migration while the list request is in flight.
+	s.cacheMu.RLock()
+
+	stale := make(map[completionKey]struct{}, len(s.pending))
+
+	for key := range s.pending {
+		stale[key] = struct{}{}
+	}
+
+	s.cacheMu.RUnlock()
+
 	records, err := s.store.List(ctx)
 	if err != nil {
 		log.Printf("reconcile: list migrations: %v", err)
@@ -23,6 +35,11 @@ func (s *Service) Reconcile(ctx context.Context) {
 			return
 		}
 		live[record.ID] = struct{}{}
+
+		if record.Completion == nil {
+			delete(stale, completionKey{record.ID, record.UID})
+		}
+
 		s.reconcileRecord(ctx, record.ID)
 	}
 
@@ -31,6 +48,10 @@ func (s *Service) Reconcile(ctx context.Context) {
 		if _, exists := live[id]; !exists {
 			delete(s.cache, id)
 		}
+	}
+
+	for key := range stale {
+		delete(s.pending, key)
 	}
 	s.cacheMu.Unlock()
 }

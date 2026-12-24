@@ -235,6 +235,25 @@ func TestMapStatus(t *testing.T) {
 	}
 }
 
+func TestFinalizedStatusPreservesUnsuccessfulIndexes(t *testing.T) {
+	controller, _ := fakePCSM(t, func(string) (int, string) {
+		return http.StatusOK, `{"ok":true,"state":"finalized","info":"Finalized","finalization":{"completed":true,"unsuccessfulIndexes":[{"namespace":"shop.orders","indexName":"x_unique_idx","type":"failed","keys":{"x":1,"y":-1},"reason":"Cannot convert the index to unique."},{"namespace":"shop.orders","indexName":"pending_idx","type":"incomplete","reason":"index is still building"}]}}`
+	})
+	status, err := controller.Status(context.Background())
+	if err != nil || status.Phase != engine.PhaseCompleted || status.Error != "" || len(status.Warnings) != 2 {
+		t.Fatalf("finalized status = %+v, %v", status, err)
+	}
+	first, second := status.Warnings[0], status.Warnings[1]
+	if first.Code != "unsuccessfulIndex" || first.Message != "Cannot convert the index to unique." ||
+		string(first.Details) != `{"namespace":"shop.orders","indexName":"x_unique_idx","type":"failed","keys":{"x":1,"y":-1}}` {
+		t.Fatalf("first warning = %+v, details %s", first, first.Details)
+	}
+	if second.Code != "unsuccessfulIndex" || second.Message != "index is still building" ||
+		string(second.Details) != `{"namespace":"shop.orders","indexName":"pending_idx","type":"incomplete"}` {
+		t.Fatalf("second warning = %+v, details %s", second, second.Details)
+	}
+}
+
 type recordedRequest struct {
 	method, path, body string
 }

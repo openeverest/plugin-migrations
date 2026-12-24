@@ -48,6 +48,8 @@ type Service struct {
 	createMu sync.Mutex
 	cacheMu  sync.RWMutex
 	cache    map[string]observation
+	// Pending worker reports are private until the store acknowledges them.
+	pending map[completionKey]observation
 }
 
 func NewService(
@@ -61,6 +63,7 @@ func NewService(
 	service := &Service{
 		registry: registry, store: store, workloads: workloads, everest: everestAPI, secrets: secrets,
 		cleanupEngines: map[string]engine.Engine{}, now: time.Now, newID: randomID, cache: map[string]observation{},
+		pending: map[completionKey]observation{},
 	}
 	for _, cleanupEngine := range cleanupEngines {
 		service.cleanupEngines[cleanupEngine.ID()] = cleanupEngine
@@ -581,6 +584,7 @@ func (s *Service) Delete(ctx context.Context, token, id string, force bool) erro
 	}
 	s.cacheMu.Lock()
 	delete(s.cache, id)
+	delete(s.pending, completionKey{id, record.UID})
 	s.cacheMu.Unlock()
 	return nil
 }

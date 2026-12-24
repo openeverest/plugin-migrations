@@ -267,7 +267,15 @@ resources.
 Updates use `resourceVersion` optimistic concurrency.
 
 Records also support an optional `completion` snapshot containing `message`,
-`progress` and `completedAt`. The API reports valid snapshots as `completed`.
+`progress`, `completedAt` and `warnings`. The API reports valid snapshots as `completed`.
+Warnings are an array of engine-reported nonfatal problems, with a `code`,
+`message` and optional structured `details`. PCSM's unsuccessful index reports
+are saved in this array before worker retirement and displayed in migration history.
+If the encoded record exceeds the 1 MiB ConfigMap limit, the backend keeps a
+prefix of complete warnings. `omittedWarnings` counts the remaining entries.
+The list shows the total, and the details page flags the missing reports even
+when no individual warning fits.
+
 Only a completed observation can create the snapshot, and the first committed
 result wins. `completedAt` records when the backend observed completion.
 Conflict retries merge onto the latest record without replacing concurrent
@@ -284,8 +292,14 @@ backend restart or when the worker's engine is no longer enabled. Existing
 endpoint access checks still apply. Invalid saved results are shown as unknown
 without starting or querying the worker.
 
-A failed completion write is retried on a later observation; it is not cached
-as durable history. If a cutover command was already accepted, an observation
+A failed completion write is retried on a later refresh. When the worker
+reported warnings, the backend keeps the first report in memory and retries
+the write before polling the worker again. A worker restart can otherwise
+erase the index report. Pending results do not appear as completed history
+or authorize retirement. If the backend also restarts before a successful
+write, recovery depends on what the worker can still report.
+
+If a cutover command was already accepted, an observation
 save failure does not replay the command or report that it was rejected.
 The response explains that the command was accepted and the result needs to
 be refreshed.
@@ -495,6 +509,7 @@ cleanup; the UI offers it as **Delete anyway** after a failed delete.
   "phase": "full-load",
   "message": "Initial Sync: Cloning Data",
   "error": "",
+  "warnings": [],
   "progress": {
     "bytesTotal": 1073741824,
     "bytesCopied": 268435456,

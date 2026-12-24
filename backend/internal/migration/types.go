@@ -4,6 +4,7 @@
 package migration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"time"
@@ -153,22 +154,24 @@ type EndpointView struct {
 
 // View is the API representation of a migration (docs/architecture.md §8).
 type View struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	Engine         string            `json:"engine"`
-	Source         EndpointView      `json:"source"`
-	Target         EndpointView      `json:"target"`
-	Options        json.RawMessage   `json:"options"`
-	BackupStorage  *BackupStorageRef `json:"backupStorage,omitempty"`
-	CreatedAt      time.Time         `json:"createdAt"`
-	StartedAt      *time.Time        `json:"startedAt,omitempty"`
-	CompletedAt    *time.Time        `json:"completedAt,omitempty"`
-	Phase          engine.Phase      `json:"phase"`
-	Message        string            `json:"message"`
-	Error          string            `json:"error"`
-	Progress       engine.Progress   `json:"progress"`
-	ObservedAt     *time.Time        `json:"observedAt,omitempty"`
-	AllowedActions []Action          `json:"allowedActions"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Engine          string            `json:"engine"`
+	Source          EndpointView      `json:"source"`
+	Target          EndpointView      `json:"target"`
+	Options         json.RawMessage   `json:"options"`
+	BackupStorage   *BackupStorageRef `json:"backupStorage,omitempty"`
+	CreatedAt       time.Time         `json:"createdAt"`
+	StartedAt       *time.Time        `json:"startedAt,omitempty"`
+	CompletedAt     *time.Time        `json:"completedAt,omitempty"`
+	Phase           engine.Phase      `json:"phase"`
+	Message         string            `json:"message"`
+	Error           string            `json:"error"`
+	Warnings        []engine.Warning  `json:"warnings"`
+	OmittedWarnings int               `json:"omittedWarnings,omitempty"`
+	Progress        engine.Progress   `json:"progress"`
+	ObservedAt      *time.Time        `json:"observedAt,omitempty"`
+	AllowedActions  []Action          `json:"allowedActions"`
 }
 
 func endpointView(endpoint Endpoint) EndpointView {
@@ -180,8 +183,9 @@ func endpointView(endpoint Endpoint) EndpointView {
 
 // observation is a worker status captured at a point in time.
 type observation struct {
-	status engine.Status
-	at     time.Time
+	status          engine.Status
+	at              time.Time
+	omittedWarnings int
 	// workerReady is false when no worker can act, so only delete is allowed.
 	workerReady bool
 	// canPause comes from the engine: some cannot continue a stopped run.
@@ -194,7 +198,18 @@ func newView(record Record, observed observation) View {
 		Source: endpointView(record.Source), Target: endpointView(record.Target),
 		Options: record.Options, BackupStorage: record.BackupStorage, CreatedAt: record.CreatedAt, StartedAt: record.StartedAt,
 		Phase: observed.status.Phase, Message: observed.status.Message, Error: observed.status.Error,
-		Progress: observed.status.Progress, AllowedActions: allowedActions(observed),
+		Warnings:        make([]engine.Warning, len(observed.status.Warnings)),
+		OmittedWarnings: observed.omittedWarnings,
+		Progress:        observed.status.Progress, AllowedActions: allowedActions(observed),
+	}
+	// Edits to a returned view must not change cached observations.
+	for i, warning := range observed.status.Warnings {
+		warning.Details = bytes.Clone(warning.Details)
+		view.Warnings[i] = warning
+	}
+	if last := view.Progress.LastReplicatedAt; last != nil {
+		at := *last
+		view.Progress.LastReplicatedAt = &at
 	}
 	if !observed.at.IsZero() {
 		at := observed.at

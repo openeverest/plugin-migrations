@@ -42,7 +42,14 @@ func cloneRecord(record Record) Record {
 	}
 	if record.Completion != nil {
 		completion := *record.Completion
-		completion.Progress = cloneProgress(completion.Progress)
+		if completion.Progress.LastReplicatedAt != nil {
+			at := *completion.Progress.LastReplicatedAt
+			completion.Progress.LastReplicatedAt = &at
+		}
+		completion.Warnings = slices.Clone(completion.Warnings)
+		for i := range completion.Warnings {
+			completion.Warnings[i].Details = slices.Clone(completion.Warnings[i].Details)
+		}
 		record.Completion = &completion
 	}
 	return record
@@ -55,6 +62,9 @@ func (m *memoryStore) Create(_ context.Context, record Record) (Record, error) {
 		return Record{}, newError(KindConflict, "exists")
 	}
 	m.version++
+	if record.UID == "" {
+		record.UID = fmt.Sprintf("uid-%d", m.version)
+	}
 	record.ResourceVersion = fmt.Sprint(m.version)
 	m.records[record.ID] = cloneRecord(record)
 	return cloneRecord(record), nil

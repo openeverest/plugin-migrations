@@ -38,6 +38,21 @@ type statusResponse struct {
 		Completed               bool   `json:"completed"`
 		CloneCompleted          bool   `json:"cloneCompleted"`
 	} `json:"initialSync"`
+	Finalization *struct {
+		UnsuccessfulIndexes []unsuccessfulIndex `json:"unsuccessfulIndexes"`
+	} `json:"finalization"`
+}
+
+type indexWarningDetails struct {
+	Namespace string          `json:"namespace"`
+	IndexName string          `json:"indexName"`
+	Type      string          `json:"type"`
+	Keys      json.RawMessage `json:"keys,omitempty"`
+}
+
+type unsuccessfulIndex struct {
+	indexWarningDetails
+	Reason string `json:"reason"`
 }
 
 // actionResponse is PCSM's generic {ok, error} reply for POST endpoints.
@@ -134,6 +149,17 @@ func mapStatus(response statusResponse) (engine.Status, error) {
 		status.Phase = engine.PhaseFinalizing
 	case "finalized":
 		status.Phase = engine.PhaseCompleted
+		if response.Finalization != nil {
+			for _, index := range response.Finalization.UnsuccessfulIndexes {
+				details, err := json.Marshal(index.indexWarningDetails)
+				if err != nil {
+					return engine.Status{}, fmt.Errorf("encode PCSM index warning: %w", err)
+				}
+				status.Warnings = append(status.Warnings, engine.Warning{
+					Code: "unsuccessfulIndex", Message: index.Reason, Details: details,
+				})
+			}
+		}
 	case "failed":
 		status.Phase = engine.PhaseFailed
 	default:

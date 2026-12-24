@@ -90,6 +90,67 @@ func TestStoreCompletionRoundTripAndLegacyRecord(t *testing.T) {
 	}
 }
 
+func TestStoreBoundsWarningsByEncodedRecordSize(t *testing.T) {
+	ctx := context.Background()
+	client := kubetest.NewVersionedClient()
+	store := NewStore(client, testNamespace)
+	record, err := store.Create(ctx, testRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Escaping '<' takes six bytes in the serialized record. Keep both the
+	// first small warning and all the other fields when the second won't fit.
+	record.Completion = &migration.Completion{
+		Message: "Finalized", CompletedAt: record.CreatedAt.Add(time.Minute),
+		Warnings: []engine.Warning{
+			{Code: "unsuccessfulIndex", Message: "first"},
+			{Code: "unsuccessfulIndex", Message: strings.Repeat("<", 180000)},
+			{Code: "unsuccessfulIndex", Message: "last"},
+		},
+	}
+	saved, err := store.Update(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(record.Completion.Warnings) != 3 || record.Completion.OmittedWarnings != 0 {
+		t.Fatal("store changed caller's warning report")
+	}
+	if saved.Completion.OmittedWarnings != 2 || len(saved.Completion.Warnings) != 1 ||
+		saved.Completion.Warnings[0].Message != "first" || saved.Completion.Message != "Finalized" {
+		t.Fatalf("unexpected warning summary: %d retained, %d omitted", len(saved.Completion.Warnings), saved.Completion.OmittedWarnings)
+	}
+	cm, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil || len(cm.Data[recordKey]) > 1<<20 {
+		t.Fatalf("ConfigMap storage limit exceeded: %v", err)
+	}
+	restarted := NewStore(client, testNamespace)
+	again, err := restarted.Get(ctx, record.ID)
+	if err != nil || !reflect.DeepEqual(again.Completion, saved.Completion) {
+		t.Fatalf("warning count changed on read: %v", err)
+	}
+}
+
+func TestStoreReportsWhenNoWarningFits(t *testing.T) {
+	ctx := context.Background()
+	store := NewStore(kubetest.NewVersionedClient(), testNamespace)
+	record, err := store.Create(ctx, testRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Completion = &migration.Completion{
+		CompletedAt: record.CreatedAt.Add(time.Minute),
+		Warnings:    []engine.Warning{{Code: "unsuccessfulIndex", Message: strings.Repeat("x", 1<<20)}},
+	}
+	saved, err := store.Update(ctx, record)
+	if err != nil || saved.Completion == nil || saved.Completion.OmittedWarnings != 1 ||
+		saved.Completion.Warnings == nil || len(saved.Completion.Warnings) != 0 {
+		t.Fatalf("expected an explicit count and empty warning array, got %+v, %v", saved.Completion, err)
+	}
+	if _, err := store.Update(ctx, saved); err != nil {
+		t.Fatalf("resaving a bounded report: %v", err)
+	}
+}
+
 func testRecord() migration.Record {
 	return migration.Record{
 		ID: "mig-abc", Name: "orders", Engine: "pcsm",

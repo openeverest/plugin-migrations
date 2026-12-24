@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -68,9 +69,10 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	if h.controller.statusCalls != statusCalls || h.workloads.syncCalls.Load() != syncCalls {
 		t.Fatal("completed history contacted its worker")
 	}
+	wantLast := *saved.Completion.Progress.LastReplicatedAt
 	*view.Progress.LastReplicatedAt = view.ObservedAt.Add(time.Hour)
 	again, err := restarted.Get(ctx, "jwt", "mig-1")
-	if err != nil || !reflect.DeepEqual(again.Progress, saved.Completion.Progress) {
+	if err != nil || again.Progress.LastReplicatedAt == nil || !again.Progress.LastReplicatedAt.Equal(wantLast) {
 		t.Fatalf("view mutation changed history: %+v, %v", again, err)
 	}
 	if _, err := h.service.Create(ctx, "jwt", externalRequest()); KindOf(err) != KindConflict {
@@ -82,6 +84,68 @@ func TestCompletedHistorySurvivesRestartWithoutWorkerOrEngine(t *testing.T) {
 	}
 	if list, err := restarted.List(ctx, "jwt"); err != nil || len(list) != 0 {
 		t.Fatalf("inaccessible history listed: %+v, %v", list, err)
+	}
+}
+
+func TestHistoryShowsOmittedCountWhenNoWarningFits(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t)
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	record, err := h.store.Get(ctx, "mig-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.Completion = &Completion{CompletedAt: h.service.now(), Warnings: []engine.Warning{}, OmittedWarnings: 3}
+	if _, err := h.store.Update(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := h.service.Get(ctx, "jwt", record.ID)
+	if err != nil || detail.Phase != engine.PhaseCompleted || detail.OmittedWarnings != 3 || len(detail.Warnings) != 0 {
+		t.Fatalf("completed report = %+v, %v", detail, err)
+	}
+	list, err := h.service.List(ctx, "jwt")
+	if err != nil || len(list) != 1 || !reflect.DeepEqual(list[0], detail) {
+		t.Fatalf("list lost omitted count: %+v, %v", list, err)
+	}
+}
+
+func TestViewEditsDoNotChangeCachedStatus(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.service.Create(ctx, "jwt", externalRequest()); err != nil {
+		t.Fatal(err)
+	}
+	const details = `{"indexName":"unique_idx"}`
+	last := h.service.now()
+	wantLast := last
+	h.controller.status = engine.Status{
+		Phase:    engine.PhaseReplicating,
+		Progress: engine.Progress{LastReplicatedAt: &last},
+		Warnings: []engine.Warning{{Code: "indexWarning", Message: "index build delayed", Details: json.RawMessage(details)}},
+	}
+	view, err := h.service.Get(ctx, "jwt", "mig-1")
+	if err != nil || len(view.Warnings) != 1 || string(view.Warnings[0].Details) != details {
+		t.Fatalf("detail warnings = %+v, %v", view.Warnings, err)
+	}
+	view.Warnings[0].Message = "edited"
+	view.Warnings[0].Details[0] = 'x'
+	if view.Progress.LastReplicatedAt == nil {
+		t.Fatal("detail response lost replication time")
+	}
+	*view.Progress.LastReplicatedAt = last.Add(time.Hour)
+
+	list, err := h.service.List(ctx, "jwt")
+	if err != nil || len(list) != 1 || len(list[0].Warnings) != 1 {
+		t.Fatalf("list = %+v, %v", list, err)
+	}
+	warning := list[0].Warnings[0]
+	if at := list[0].Progress.LastReplicatedAt; at == nil || !at.Equal(wantLast) {
+		t.Fatalf("view edit changed cached replication time: %v", at)
+	}
+	if warning.Message != "index build delayed" || string(warning.Details) != details {
+		t.Fatalf("view mutation changed cached warning: %+v", warning)
 	}
 }
 
@@ -175,6 +239,9 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.controller.status = completedObservation().status
+	h.controller.status.Warnings = []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed"}}
+	firstSeen := h.service.now().UTC()
+	h.service.now = func() time.Time { return firstSeen }
 	h.service.store = updateInterceptStore{Store: h.store, update: func(context.Context, Record) (Record, error) {
 		return Record{}, errors.New("storage unavailable")
 	}}
@@ -185,6 +252,9 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	if _, err := h.service.Get(ctx, "jwt", "mig-1"); KindOf(err) != KindUnavailable {
 		t.Fatalf("save failure = %v", err)
 	}
+	// PCSM recovers the finalized state from a checkpoint without its index report.
+	h.controller.status.Warnings = nil
+	h.service.now = func() time.Time { return firstSeen.Add(time.Hour) }
 	h.service.Reconcile(ctx)
 	list, err := h.service.List(ctx, "jwt")
 	if err != nil || len(list) != 1 || list[0].Phase == engine.PhaseCompleted {
@@ -195,9 +265,23 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 		t.Fatal("failed write changed persisted record")
 	}
 	h.service.store = h.store
+	retired := 0
+	h.workloads.retire = func(_ context.Context, record Record) error {
+		retired++
+		if record.Completion == nil || len(record.Completion.Warnings) != 1 ||
+			record.Completion.Warnings[0].Message != "index build failed" {
+			t.Fatalf("retired before saving the original report: %+v", record.Completion)
+		}
+		return nil
+	}
+	h.service.Reconcile(ctx)
 	view, err := h.service.Get(ctx, "jwt", "mig-1")
-	if err != nil || view.Phase != engine.PhaseCompleted {
+	if err != nil || view.Phase != engine.PhaseCompleted || retired != 1 || len(view.Warnings) != 1 ||
+		view.CompletedAt == nil || !view.CompletedAt.Equal(firstSeen) || h.controller.statusCalls != 1 {
 		t.Fatalf("completion was not retried: %+v, %v", view, err)
+	}
+	if len(h.service.pending) != 0 {
+		t.Fatal("pending report retained after successful retry")
 	}
 }
 
@@ -303,12 +387,17 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	}
 	h.service.Reconcile(ctx)
 
+	const details = `{"indexName":"unique_idx"}`
+	warnings := []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed", Details: json.RawMessage(details)}}
 	attempts := 0
 	h.workloads.retire = func(ctx context.Context, record Record) error {
 		attempts++
 		saved, err := h.store.Get(ctx, record.ID)
 		if err != nil || saved.Completion == nil || !reflect.DeepEqual(saved.Completion, record.Completion) {
 			t.Fatalf("worker deletion before durable completion: %+v, %v", saved, err)
+		}
+		if !reflect.DeepEqual(saved.Completion.Warnings, warnings) {
+			t.Fatalf("worker deletion before warnings were saved: %+v", saved.Completion.Warnings)
 		}
 		if attempts == 1 {
 			return errors.New("Kubernetes temporarily unavailable")
@@ -323,6 +412,7 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	}
 
 	h.controller.status = completedObservation().status
+	h.controller.status.Warnings = []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed", Details: json.RawMessage(details)}}
 	h.service.Reconcile(ctx)
 	if attempts != 1 {
 		t.Fatalf("worker deletion attempts = %d, want 1", attempts)
@@ -330,6 +420,9 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	before, err := h.service.Get(ctx, "jwt", "mig-1")
 	if err != nil || before.Phase != engine.PhaseCompleted || before.CompletedAt == nil {
 		t.Fatalf("deployment delete failure hid completed result: %+v, %v", before, err)
+	}
+	if !reflect.DeepEqual(before.Warnings, warnings) {
+		t.Fatalf("completed detail warnings = %+v", before.Warnings)
 	}
 	h.service.Reconcile(ctx)
 	after, err := h.service.Get(ctx, "jwt", "mig-1")

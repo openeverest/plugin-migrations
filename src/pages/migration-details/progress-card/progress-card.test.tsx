@@ -16,6 +16,7 @@ const migration: Migration = {
   phase: 'completed',
   message: '',
   error: '',
+  warnings: [],
   progress: { bytesTotal: 100, bytesCopied: 100, lagSeconds: 91, eventsApplied: 8, readyForCutover: false },
   allowedActions: ['delete'],
 };

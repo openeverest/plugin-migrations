@@ -14,6 +14,7 @@ function migration(phase: MigrationPhase): Migration {
     phase,
     message: '',
     error: '',
+    warnings: [],
     progress: { bytesTotal: 1_000, bytesCopied: 250, lagSeconds: 7, eventsApplied: 0, readyForCutover: false },
     allowedActions: [],
   };

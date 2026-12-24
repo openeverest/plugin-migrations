@@ -18,5 +18,7 @@ export const Messages = {
   copied: (copied: string, total: string) => `${copied} / ${total}`,
   copiedUnknownTotal: (copied: string) => `${copied} copied`,
   lag: (lag: string) => `Lag ${lag}`,
+  warningCount: (count: number) => `${count} ${count === 1 ? 'warning' : 'warnings'}`,
+  warningPreview: (label: string, summary: string) => `${label} · ${summary}`,
   noProgress: '—',
 };

@@ -43,6 +43,12 @@ export interface BackupStorageRef {
   name: string;
 }
 
+export interface MigrationWarning {
+  code: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
 export interface Migration {
   id: string;
   name: string;
@@ -58,6 +64,8 @@ export interface Migration {
   phase: MigrationPhase;
   message: string;
   error: string;
+  warnings: MigrationWarning[];
+  omittedWarnings?: number;
   progress: MigrationProgress;
   observedAt?: string;
   allowedActions: MigrationAction[];

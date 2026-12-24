@@ -1,6 +1,19 @@
+import type { MigrationWarning } from '../api/migrations.types';
 import { Messages } from './format.messages';
+import { readString } from './guards.utils';
 
 const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+
+export function formatIndexWarning(warning: MigrationWarning): string | undefined {
+  if (warning.code !== 'unsuccessfulIndex' || !warning.details) return undefined;
+  const namespace = readString(warning.details, 'namespace');
+  const name = readString(warning.details, 'indexName');
+  if (!namespace || !name) return undefined;
+
+  return warning.message.startsWith('convert to unique:')
+    ? Messages.uniqueIndex(namespace, name)
+    : Messages.index(namespace, name, readString(warning.details, 'type'));
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';

@@ -90,6 +90,11 @@ func (m *memoryStore) List(context.Context) ([]Record, error) {
 	return records, nil
 }
 
+func (m *memoryStore) ListForReconcile(ctx context.Context) ([]Record, error) {
+	records, err := m.List(ctx)
+	return slices.DeleteFunc(records, func(r Record) bool { return !r.RetiredAt.IsZero() }), err
+}
+
 func (m *memoryStore) Update(_ context.Context, record Record) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -119,7 +124,7 @@ type fakeWorkloads struct {
 	applyErr   error
 	targetBusy bool
 	syncCalls  atomic.Int32
-	retire     func(context.Context, Record) error
+	retire     func(context.Context, Record) (bool, error)
 }
 
 func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.WorkerSpec) error {
@@ -133,9 +138,9 @@ func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) {
 	f.syncCalls.Add(1)
 	return f.state, nil
 }
-func (f *fakeWorkloads) Retire(ctx context.Context, record Record) error {
+func (f *fakeWorkloads) Retire(ctx context.Context, record Record) (bool, error) {
 	if f.retire == nil {
-		return nil
+		return true, nil
 	}
 	return f.retire(ctx, record)
 }

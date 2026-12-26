@@ -64,6 +64,10 @@ type Record struct {
 	UID string `json:"-"`
 	// ResourceVersion enables optimistic concurrency; it is not serialized.
 	ResourceVersion string `json:"-"`
+	// RetiredAt records when the reconciler confirmed worker cleanup.
+	// ListForReconcile skips records with the retired-at label even when a
+	// malformed timestamp leaves this field zero.
+	RetiredAt time.Time `json:"-"`
 }
 
 // BackupStorageRef names an OpenEverest BackupStorage. It lives in the
@@ -79,6 +83,7 @@ type Store interface {
 	Create(ctx context.Context, record Record) (Record, error)
 	Get(ctx context.Context, id string) (Record, error)
 	List(ctx context.Context) ([]Record, error)
+	ListForReconcile(ctx context.Context) ([]Record, error)
 	Update(ctx context.Context, record Record) (Record, error)
 	Delete(ctx context.Context, id string) error
 }
@@ -88,8 +93,8 @@ type Workloads interface {
 	Apply(ctx context.Context, record Record, worker engine.WorkerSpec) error
 	// Sync advances the worker rollout (bootstrap, then worker) and reports it.
 	Sync(ctx context.Context, id string) (WorkerState, error)
-	// Retire stops the completed worker and removes its Secret and Service once it has shut down.
-	Retire(ctx context.Context, record Record) error
+	// Retire reports true only after the worker, Secret and Service are gone.
+	Retire(ctx context.Context, record Record) (retired bool, err error)
 	BaseURL(id string, port int32) string
 	// TargetHasWorkloads checks for Pods and controllers that can still run
 	// against the target, including those of deleted migrations.

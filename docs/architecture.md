@@ -307,8 +307,20 @@ be refreshed.
 Once a PCSM result is saved, the reconciler requests cascading deletion of the
 worker Deployment. It removes the worker's Secret and Service after the
 migration's workloads have stopped and retries failed deletions. The bootstrap
-Job stays with the ConfigMap for inspection. For other engines, deleting the
-migration stops the worker after its engine cleanup.
+Job stays with the ConfigMap for inspection. Once the worker, Secret and Service
+are gone, the reconciler sets the ConfigMap label `migrations.openeverest.io/retired-at`
+to the UTC time it confirmed cleanup (e.g. `20261226T090247Z`). Retired migrations
+remain visible in history.
+
+The reconciler skips any record with this label, even if the timestamp
+is empty or malformed. To recheck cleanup,
+remove the label from the migration's ConfigMap. The next pass checks the
+resources again and writes a fresh timestamp once it confirms cleanup.
+
+Older records without a saved result still need a worker to report success
+before cleanup can start. For other engines, deleting the migration stops the
+worker after its engine cleanup.
+
 A completed PCSM record can stay in history when another PCSM migration starts
 against the same target. During replication, PCSM keeps durable checkpoints in
 the target cluster and can resume after a restart.

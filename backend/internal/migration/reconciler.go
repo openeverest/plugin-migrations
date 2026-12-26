@@ -24,7 +24,7 @@ func (s *Service) Reconcile(ctx context.Context) {
 
 	s.cacheMu.RUnlock()
 
-	records, err := s.store.List(ctx)
+	records, err := s.store.ListForReconcile(ctx)
 	if err != nil {
 		log.Printf("reconcile: list migrations: %v", err)
 		return
@@ -67,6 +67,11 @@ func (s *Service) reconcileRecord(ctx context.Context, id string) {
 		return
 	}
 
+	if !record.RetiredAt.IsZero() {
+		// Another backend may have finished cleanup since the list request.
+		return
+	}
+
 	record, observed, err := s.refresh(ctx, record)
 
 	if err == nil && record.StartedAt == nil && observed.status.Idle {
@@ -78,12 +83,30 @@ func (s *Service) reconcileRecord(ctx context.Context, id string) {
 	if err != nil {
 		observed = observation{status: engine.Status{Phase: engine.PhaseUnknown, Error: "The migration result could not be refreshed"}, at: s.now().UTC()}
 	} else if record.Engine == pcsm.ID && observed.status.Phase == engine.PhaseCompleted {
-		if err := s.workloads.Retire(ctx, record); err != nil {
-			log.Printf("migration %s: retire worker: %v", id, err)
-		}
+		s.retireWorker(ctx, record)
 	}
 
 	s.storeObservation(id, observed)
+}
+
+func (s *Service) retireWorker(ctx context.Context, record Record) {
+	retired, err := s.workloads.Retire(ctx, record)
+
+	if err != nil {
+		log.Printf("migration %s: retire worker: %v", record.ID, err)
+		return
+	}
+
+	if !retired {
+		return
+	}
+
+	// On a conflict, the next pass checks cleanup again against the latest record.
+	record.RetiredAt = s.now().UTC()
+
+	if _, err := s.store.Update(ctx, record); err != nil {
+		log.Printf("migration %s: mark retired: %v", record.ID, err)
+	}
 }
 
 func (s *Service) start(ctx context.Context, record Record) (Record, bool) {

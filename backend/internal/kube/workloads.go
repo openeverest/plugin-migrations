@@ -302,16 +302,16 @@ func (w *Workloads) Sync(ctx context.Context, id string) (migration.WorkerState,
 
 // Retire stops a completed worker before deleting its connection Secret and Service.
 // The reconciler retries while any of the migration's workloads are still running.
-func (w *Workloads) Retire(ctx context.Context, record migration.Record) error {
+func (w *Workloads) Retire(ctx context.Context, record migration.Record) (bool, error) {
 	deployments := w.client.AppsV1().Deployments(w.namespace)
 	deployment, err := getWorkerResource(ctx, record.ID, "Deployment", deployments.Get)
 
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	if deployment != nil {
-		return deleteWorkerResource(ctx, record, "Deployment", deployment, deployments.Delete,
+		return false, deleteWorkerResource(ctx, record, "Deployment", deployment, deployments.Delete,
 			metav1.DeleteOptions{PropagationPolicy: ptr.To(metav1.DeletePropagationForeground)})
 	}
 
@@ -319,23 +319,28 @@ func (w *Workloads) Retire(ctx context.Context, record migration.Record) error {
 	secret, err := getWorkerResource(ctx, record.ID, "Secret", secrets.Get)
 
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	services := w.client.CoreV1().Services(w.namespace)
 	service, err := getWorkerResource(ctx, record.ID, "Service", services.Get)
 
-	if err != nil || (secret == nil && service == nil) {
-		return err
+	if err != nil {
+		return false, err
 	}
 
 	running, err := w.hasWorkloads(ctx, labels.Set{labelManagedBy: managedByValue, labelID: record.ID})
 
 	if err != nil || running {
-		return err
+		return false, err
 	}
 
-	return errors.Join(
+	// A successful delete request can leave resources waiting on finalizers.
+	if secret == nil && service == nil {
+		return true, nil
+	}
+
+	return false, errors.Join(
 		deleteWorkerResource(ctx, record, "Secret", secret, secrets.Delete, metav1.DeleteOptions{}),
 		deleteWorkerResource(ctx, record, "Service", service, services.Delete, metav1.DeleteOptions{}),
 	)

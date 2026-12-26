@@ -245,9 +245,9 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	h.service.store = updateInterceptStore{Store: h.store, update: func(context.Context, Record) (Record, error) {
 		return Record{}, errors.New("storage unavailable")
 	}}
-	h.workloads.retire = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) (bool, error) {
 		t.Fatal("reconciliation attempted to delete a worker with an unsaved completion")
-		return nil
+		return false, nil
 	}
 	if _, err := h.service.Get(ctx, "jwt", "mig-1"); KindOf(err) != KindUnavailable {
 		t.Fatalf("save failure = %v", err)
@@ -266,13 +266,13 @@ func TestCompletionSaveFailureNeverCachesFinalHistory(t *testing.T) {
 	}
 	h.service.store = h.store
 	retired := 0
-	h.workloads.retire = func(_ context.Context, record Record) error {
+	h.workloads.retire = func(_ context.Context, record Record) (bool, error) {
 		retired++
 		if record.Completion == nil || len(record.Completion.Warnings) != 1 ||
 			record.Completion.Warnings[0].Message != "index build failed" {
 			t.Fatalf("retired before saving the original report: %+v", record.Completion)
 		}
-		return nil
+		return true, nil
 	}
 	h.service.Reconcile(ctx)
 	view, err := h.service.Get(ctx, "jwt", "mig-1")
@@ -356,9 +356,9 @@ func TestInvalidCompletionStaysVisibleWithoutWorkerAccess(t *testing.T) {
 	if _, err := h.store.Update(ctx, record); err != nil {
 		t.Fatal(err)
 	}
-	h.workloads.retire = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) (bool, error) {
 		t.Fatal("invalid completion triggered worker deletion")
-		return nil
+		return false, nil
 	}
 	view, err := h.service.Get(ctx, "jwt", "mig-1")
 	if err != nil || view.Phase != engine.PhaseUnknown || view.Error == "" || view.CompletedAt != nil {
@@ -390,7 +390,7 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	const details = `{"indexName":"unique_idx"}`
 	warnings := []engine.Warning{{Code: "unsuccessfulIndex", Message: "index build failed", Details: json.RawMessage(details)}}
 	attempts := 0
-	h.workloads.retire = func(ctx context.Context, record Record) error {
+	h.workloads.retire = func(ctx context.Context, record Record) (bool, error) {
 		attempts++
 		saved, err := h.store.Get(ctx, record.ID)
 		if err != nil || saved.Completion == nil || !reflect.DeepEqual(saved.Completion, record.Completion) {
@@ -400,9 +400,9 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 			t.Fatalf("worker deletion before warnings were saved: %+v", saved.Completion.Warnings)
 		}
 		if attempts == 1 {
-			return errors.New("Kubernetes temporarily unavailable")
+			return false, errors.New("Kubernetes temporarily unavailable")
 		}
-		return nil
+		return attempts >= 3, nil
 	}
 
 	h.controller.status = engine.Status{Phase: engine.PhaseFailed}
@@ -424,10 +424,53 @@ func TestReconcileRetiresWorkerAndRetriesWithoutLosingCompletion(t *testing.T) {
 	if !reflect.DeepEqual(before.Warnings, warnings) {
 		t.Fatalf("completed detail warnings = %+v", before.Warnings)
 	}
-	h.service.Reconcile(ctx)
+	h.service.Reconcile(ctx) // Cleanup still pending.
+	h.service.Reconcile(ctx) // Cleanup confirmed.
+	h.service.Reconcile(ctx) // Retired history should be skipped.
 	after, err := h.service.Get(ctx, "jwt", "mig-1")
-	if err != nil || attempts != 2 || !reflect.DeepEqual(before, after) {
+	if err != nil || attempts != 3 || !reflect.DeepEqual(before, after) {
 		t.Fatalf("retirement retry = %d attempts, %+v, %v", attempts, after, err)
+	}
+}
+
+func TestReconcileLegacyPCSMRetiresOnlyAfterObservedSuccess(t *testing.T) {
+	h := newHarnessForEngine(t, pcsm.ID)
+	ctx := context.Background()
+	request := externalRequest()
+	request.Engine = pcsm.ID
+	if _, err := h.service.Create(ctx, "jwt", request); err != nil {
+		t.Fatal(err)
+	}
+	h.service.Reconcile(ctx)
+
+	// Before completion snapshots, a started migration depended on live worker status.
+	h.workloads.state = WorkerState{}
+	h.service.Reconcile(ctx)
+	old, err := h.store.Get(ctx, "mig-1")
+	if err != nil || old.StartedAt == nil || old.Completion != nil || !old.RetiredAt.IsZero() {
+		t.Fatalf("unavailable worker = %+v, %v", old, err)
+	}
+
+	h.workloads.state = WorkerState{Ready: true}
+	h.controller.status = completedObservation().status
+	h.service.store = updateInterceptStore{Store: h.store, update: func(ctx context.Context, r Record) (Record, error) {
+		if !r.RetiredAt.IsZero() {
+			return Record{}, errors.New("could not mark retirement")
+		}
+		return h.store.Update(ctx, r)
+	}}
+	h.service.Reconcile(ctx)
+	saved, err := h.store.Get(ctx, old.ID)
+	if err != nil || saved.Completion == nil || !saved.RetiredAt.IsZero() {
+		t.Fatalf("failed marker write = %+v, %v", saved, err)
+	}
+
+	h.service.store = h.store
+	calls := h.controller.statusCalls
+	h.service.Reconcile(ctx)
+	retired, err := h.store.Get(ctx, old.ID)
+	if err != nil || retired.RetiredAt.IsZero() || !reflect.DeepEqual(saved.Completion, retired.Completion) || h.controller.statusCalls != calls {
+		t.Fatalf("retry changed the saved result or polled the worker: %+v, %v", retired, err)
 	}
 }
 
@@ -481,9 +524,9 @@ func TestCompletedNonPCSMWorkerRemainsAvailableForTeardown(t *testing.T) {
 	}
 	h.service.Reconcile(ctx)
 	h.controller.status = completedObservation().status
-	h.workloads.retire = func(context.Context, Record) error {
+	h.workloads.retire = func(context.Context, Record) (bool, error) {
 		t.Fatal("reconciliation tried to retire a non-PCSM worker")
-		return nil
+		return false, nil
 	}
 	h.service.Reconcile(ctx)
 	view, err := h.service.Get(ctx, "jwt", "mig-1")

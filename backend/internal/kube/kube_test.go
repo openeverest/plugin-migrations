@@ -201,6 +201,46 @@ func TestStoreRoundTripAndOptimisticConcurrency(t *testing.T) {
 	}
 }
 
+func TestStoreFiltersRetiredRecordsOnlyForReconciliation(t *testing.T) {
+	ctx := context.Background()
+	client := kubetest.NewVersionedClient()
+	store := NewStore(client, testNamespace)
+	record, err := store.Create(ctx, testRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	record.Completion = &migration.Completion{CompletedAt: record.CreatedAt.Add(time.Minute)}
+	pending, err := store.Update(ctx, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := store.ListForReconcile(ctx); err != nil || len(rows) != 1 {
+		t.Fatalf("cleanup pending: %v, %v", rows, err)
+	}
+
+	pending.RetiredAt = record.CreatedAt.Add(2 * time.Minute)
+	if _, err := store.Update(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, record.ID, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.Labels[labelRetiredAt] != "20261103T100200Z" || strings.Contains(cm.Data[recordKey], "retiredAt") {
+		t.Fatalf("unexpected retirement metadata: %v, %s", cm.Labels, cm.Data[recordKey])
+	}
+
+	restarted := NewStore(client, testNamespace)
+	if rows, err := restarted.ListForReconcile(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("retired worker still queued: %v, %v", rows, err)
+	}
+	history, err := restarted.List(ctx)
+	if err != nil || len(history) != 1 || !history[0].RetiredAt.Equal(pending.RetiredAt) {
+		t.Fatalf("retired history = %+v, %v", history, err)
+	}
+}
+
 func TestStoreListSkipsForeignAndCorruptConfigMaps(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
@@ -445,14 +485,14 @@ func TestDeleteWorkerDeployment(t *testing.T) {
 	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
 	stale := stored
 	stale.UID = "old-record-uid"
-	if err := workloads.Retire(ctx, stale); err == nil {
+	if _, err := workloads.Retire(ctx, stale); err == nil {
 		t.Fatal("accepted deletion with a stale record UID")
 	}
 
 	client.ClearActions()
-	for range 2 {
-		if err := workloads.Retire(ctx, stored); err != nil {
-			t.Fatal(err)
+	for pass := range 2 {
+		if retired, err := workloads.Retire(ctx, stored); err != nil || retired != (pass == 1) {
+			t.Fatalf("pass %d: retired = %v, err = %v", pass, retired, err)
 		}
 	}
 	if _, err := client.AppsV1().Deployments(testNamespace).Get(ctx, deployment.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
@@ -510,10 +550,10 @@ func TestRetireWorkerConnectionsWaitsForShutdownAndRetries(t *testing.T) {
 	client := fake.NewSimpleClientset(secret, service, replicaSet, pod, newWorker, bootstrap)
 	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
 
-	retire := func() {
+	retire := func(wantRetired bool) {
 		t.Helper()
-		if err := workloads.Retire(ctx, record); err != nil {
-			t.Fatal(err)
+		if retired, err := workloads.Retire(ctx, record); err != nil || retired != wantRetired {
+			t.Fatalf("retired = %v, want %v, err = %v", retired, wantRetired, err)
 		}
 	}
 	checkConnections := func() {
@@ -525,12 +565,12 @@ func TestRetireWorkerConnectionsWaitsForShutdownAndRetries(t *testing.T) {
 			t.Fatalf("Service during shutdown: %v", err)
 		}
 	}
-	retire()
+	retire(false)
 	checkConnections()
 	if err := client.AppsV1().ReplicaSets(testNamespace).Delete(ctx, replicaSet.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	retire()
+	retire(false)
 	checkConnections()
 	if err := client.CoreV1().Pods(testNamespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -545,7 +585,7 @@ func TestRetireWorkerConnectionsWaitsForShutdownAndRetries(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	if err := workloads.Retire(ctx, record); !errors.Is(err, temporaryErr) {
+	if retired, err := workloads.Retire(ctx, record); retired || !errors.Is(err, temporaryErr) {
 		t.Fatalf("first cleanup = %v, want %v", err, temporaryErr)
 	}
 	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); err != nil {
@@ -555,8 +595,8 @@ func TestRetireWorkerConnectionsWaitsForShutdownAndRetries(t *testing.T) {
 		t.Fatalf("Service should be removed despite the Secret error: %v", err)
 	}
 
-	retire()
-	retire()
+	retire(false)
+	retire(true)
 	if _, err := client.CoreV1().Secrets(testNamespace).Get(ctx, record.ID, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("Secret should be removed on retry: %v", err)
 	}
@@ -598,7 +638,7 @@ func TestRetireWorkerConnectionsChecksOwnership(t *testing.T) {
 	client := fake.NewSimpleClientset(&corev1.Secret{ObjectMeta: meta}, &corev1.Service{ObjectMeta: meta})
 	workloads := NewWorkloads(client, testNamespace, WorkerConfig{})
 
-	if err := workloads.Retire(ctx, record); err == nil {
+	if _, err := workloads.Retire(ctx, record); err == nil {
 		t.Fatal("accepted retirement of a Secret and Service owned by another record")
 	}
 	for _, action := range client.Actions() {

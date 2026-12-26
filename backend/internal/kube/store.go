@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/migration"
@@ -29,6 +29,11 @@ const (
 	labelEngine    = "migrations.openeverest.io/engine"
 	labelComponent = "app.kubernetes.io/component"
 	labelTarget    = "migrations.openeverest.io/target"
+	labelRetiredAt = "migrations.openeverest.io/retired-at"
+	recordSelector = labelManagedBy + "=" + managedByValue + "," + labelComponent + "=migration-record"
+
+	// Kubernetes label values cannot contain colons. Use basic ISO 8601 in UTC.
+	retiredAtFormat = "20060102T150405Z"
 )
 
 // Store keeps migration records in ConfigMaps of one namespace.
@@ -42,12 +47,17 @@ func NewStore(client kubernetes.Interface, namespace string) *Store {
 }
 
 func recordLabels(record migration.Record) map[string]string {
-	return map[string]string{
+	values := map[string]string{
 		labelManagedBy: managedByValue,
 		labelID:        record.ID,
 		labelEngine:    record.Engine,
 		labelComponent: "migration-record",
 	}
+	if !record.RetiredAt.IsZero() {
+		values[labelRetiredAt] = record.RetiredAt.UTC().Format(retiredAtFormat)
+	}
+
+	return values
 }
 
 func (s *Store) toConfigMap(record migration.Record) (*corev1.ConfigMap, error) {
@@ -99,6 +109,9 @@ func fromConfigMap(configMap *corev1.ConfigMap) (migration.Record, error) {
 	}
 	record.UID = string(configMap.UID)
 	record.ResourceVersion = configMap.ResourceVersion
+	if at, ok := configMap.Labels[labelRetiredAt]; ok {
+		record.RetiredAt, _ = time.Parse(retiredAtFormat, at)
+	}
 	return record, nil
 }
 
@@ -137,7 +150,15 @@ func (s *Store) Get(ctx context.Context, id string) (migration.Record, error) {
 }
 
 func (s *Store) List(ctx context.Context) ([]migration.Record, error) {
-	selector := labels.Set{labelManagedBy: managedByValue, labelComponent: "migration-record"}.String()
+	return s.list(ctx, recordSelector)
+}
+
+// ListForReconcile includes legacy records until cleanup is confirmed.
+func (s *Store) ListForReconcile(ctx context.Context) ([]migration.Record, error) {
+	return s.list(ctx, recordSelector+",!"+labelRetiredAt)
+}
+
+func (s *Store) list(ctx context.Context, selector string) ([]migration.Record, error) {
 	list, err := s.client.CoreV1().ConfigMaps(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return nil, err

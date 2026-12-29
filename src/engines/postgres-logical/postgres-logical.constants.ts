@@ -1,9 +1,16 @@
 export const POSTGRES_LOGICAL_ENGINE_ID = 'postgres-logical';
 
-/** Targets must publish a superuser connection, which creates the subscription. */
-export const POSTGRES_LOGICAL_TARGET_PROVIDERS = ['provider-percona-postgresql'];
+/**
+ * The Percona PostgreSQL provider's names: provider-percona-postgresql is the
+ * one it registered before it dropped the "provider-" prefix
+ * (openeverest/openeverest#4189), and can be dropped after GA.
+ */
+const PERCONA_POSTGRESQL_PROVIDERS = ['percona-postgresql', 'provider-percona-postgresql'];
 
-export const POSTGRES_LOGICAL_SOURCE_PROVIDERS = ['provider-percona-postgresql'];
+/** Targets must publish a superuser connection, which creates the subscription. */
+export const POSTGRES_LOGICAL_TARGET_PROVIDERS = PERCONA_POSTGRESQL_PROVIDERS;
+
+export const POSTGRES_LOGICAL_SOURCE_PROVIDERS = PERCONA_POSTGRESQL_PROVIDERS;
 
 export const POSTGRES_URI_SCHEMES = ['postgres://', 'postgresql://'];
 

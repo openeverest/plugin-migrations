@@ -179,7 +179,11 @@ func run() error {
 		return fmt.Errorf("initialize engines: %w", err)
 	}
 
-	everestClient := everest.NewClient(everest.APIURLFromEnv())
+	core, err := everest.LocateCore(os.Getenv)
+	if err != nil {
+		return err
+	}
+	everestClient := everest.NewClientAt(core)
 	service := migration.NewService(
 		registry,
 		kube.NewStore(clientset, namespace),
@@ -209,7 +213,7 @@ func run() error {
 	}
 	serverErrors := make(chan error, 1)
 	go func() {
-		log.Printf("plugin-migrations listening on :%s (workload namespace %s, engines %d)", port, namespace, len(registry.Descriptors()))
+		log.Printf("plugin-migrations listening on :%s (OpenEverest API %s, namespace %s; workload namespace %s, engines %d)", port, core.URL, core.Namespace, namespace, len(registry.Descriptors()))
 		serverErrors <- server.ListenAndServe()
 	}()
 

@@ -73,7 +73,7 @@ func (l localWorkloads) Sync(context.Context, string) (migration.WorkerState, er
 func (l localWorkloads) BaseURL(string, int32) string { return l.baseURL }
 
 func TestEndToEndMigrationLifecycle(t *testing.T) {
-	const namespace = "everest-system"
+	const namespace = "openeverest-system"
 	pcsmServer := &fakePCSMServer{state: "idle"}
 	pcsmHTTP := httptest.NewServer(pcsmServer)
 	defer pcsmHTTP.Close()

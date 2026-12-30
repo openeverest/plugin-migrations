@@ -40,9 +40,13 @@ const (
 )
 
 // The target connection must be a superuser to create the subscription.
-// provider-percona-postgresql publishes the postgres superuser; providers
-// whose connection details are not superusers are not supported yet.
-var targetProviders = []string{"provider-percona-postgresql"}
+// percona-postgresql publishes the postgres superuser; providers whose
+// connection details are not superusers are not supported yet.
+//
+// provider-percona-postgresql is the name the provider registered before it
+// dropped the "provider-" prefix (openeverest/openeverest#4189); it can be
+// dropped after GA.
+var targetProviders = []string{"percona-postgresql", "provider-percona-postgresql"}
 
 type Engine struct {
 	httpClient     *http.Client

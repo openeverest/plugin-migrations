@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ func prepareInput(options string) engine.PrepareInput {
 	return engine.PrepareInput{
 		MigrationID: "mig-ab12cd34",
 		Source:      engine.EndpointInfo{DatabaseType: "postgresql"},
-		Target:      engine.EndpointInfo{DatabaseType: "postgresql", Provider: "provider-percona-postgresql"},
+		Target:      engine.EndpointInfo{DatabaseType: "postgresql", Provider: "percona-postgresql"},
 		SourceConn:  engine.Connection{URI: "postgresql://app:s3cr%40t@legacy-db:5432/shop?sslmode=require"},
 		TargetConn: engine.Connection{
 			URI:      "postgresql://postgres:p%3Fss@orders-pg-primary.shop.svc:5432/postgres?sslmode=require",
@@ -24,6 +25,16 @@ func prepareInput(options string) engine.PrepareInput {
 		},
 		Options: json.RawMessage(options),
 		Runner:  engine.RunnerConfig{Image: "ghcr.io/openeverest/plugin-migrations-postgres-logical:dev", ImagePullPolicy: "IfNotPresent"},
+	}
+}
+
+// Until GA the provider may register either name (openeverest/openeverest#4189).
+func TestDescribeOffersBothPerconaPostgreSQLNames(t *testing.T) {
+	providers := New().Describe().TargetProviders
+	for _, name := range []string{"percona-postgresql", "provider-percona-postgresql"} {
+		if !slices.Contains(providers, name) {
+			t.Errorf("target providers %v miss %q", providers, name)
+		}
 	}
 }
 
@@ -81,7 +92,7 @@ func TestPrepareDatabaseSelection(t *testing.T) {
 	}
 
 	input = prepareInput(`{}`)
-	input.Source.Provider = "provider-percona-postgresql"
+	input.Source.Provider = "percona-postgresql"
 	if _, err := New().Prepare(input); engine.KindOf(err) != engine.KindInvalidRequest || !strings.Contains(err.Error(), "source instance") {
 		t.Fatalf("an instance source must name its database: %v", err)
 	}

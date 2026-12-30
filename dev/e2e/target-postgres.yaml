@@ -1,4 +1,4 @@
-# OpenEverest PostgreSQL target (provider-percona-postgresql). PgBouncer is
+# OpenEverest PostgreSQL target (the Percona PostgreSQL provider). PgBouncer is
 # disabled so the connection details point at the primary directly.
 apiVersion: v1
 kind: Namespace
@@ -12,6 +12,8 @@ metadata:
   namespace: shop
 spec:
   providerRef:
+    # The name released providers register. Releases with
+    # openeverest/openeverest#4189 register percona-postgresql instead.
     name: provider-percona-postgresql
   components:
     engine:

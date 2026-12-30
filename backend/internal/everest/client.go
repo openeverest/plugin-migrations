@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -90,26 +89,20 @@ func (d *ConnectionDetails) UnmarshalJSON(data []byte) error {
 type Client struct {
 	baseURL    string
 	httpClient *http.Client
+	// hint says, on a failed connection, where the client looked for core
+	// and what to set.
+	hint string
 }
 
 func NewClient(baseURL string) *Client {
 	return &Client{baseURL: strings.TrimRight(baseURL, "/"), httpClient: &http.Client{Timeout: requestTimeout}}
 }
 
-// APIURLFromEnv prefers an explicit override, then the in-cluster Service
-// variables Kubernetes injects for the "everest" Service, then its DNS name.
-func APIURLFromEnv() string {
-	if value := strings.TrimSpace(os.Getenv("EVEREST_API_URL")); value != "" {
-		return value
-	}
-	if host := os.Getenv("EVEREST_SERVICE_HOST"); host != "" {
-		port := os.Getenv("EVEREST_SERVICE_PORT")
-		if port == "" {
-			port = "8080"
-		}
-		return "http://" + host + ":" + port
-	}
-	return "http://everest.everest-system.svc.cluster.local:8080"
+// NewClientAt calls core where LocateCore found it.
+func NewClientAt(loc Location) *Client {
+	client := NewClient(loc.URL)
+	client.hint = loc.URLHint()
+	return client
 }
 
 func instancePath(ref InstanceRef) string {
@@ -143,7 +136,7 @@ type BackupStorageRef struct {
 }
 
 // BackupStorageSpec is the credential-free part of a BackupStorage
-// (backup.openeverest.io/v1alpha1, OpenEverest 2.0.0-alpha.1+). Credentials
+// (backup.openeverest.io/v1, which OpenEverest serves from 2.0.0-rc.1). Credentials
 // and the CA bundle live in the Secrets it names.
 type BackupStorageSpec struct {
 	BackupStorageClassRef ObjectRef             `json:"backupStorageClassRef"`
@@ -363,6 +356,9 @@ func (c *Client) getJSON(ctx context.Context, token, path string, destination an
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		if c.hint != "" {
+			return fmt.Errorf("%w: request failed: %s", ErrUpstream, c.hint)
 		}
 		return fmt.Errorf("%w: request failed", ErrUpstream)
 	}

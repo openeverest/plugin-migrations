@@ -1,7 +1,12 @@
-apiVersion: extensions.openeverest.io/v1alpha1
+apiVersion: extensions.openeverest.io/v1
 kind: Plugin
 metadata:
   name: {{ .Release.Name }}
+  annotations:
+    openeverest.io/contract-version: {{ index .Chart.Annotations "openeverest.io/contract-version" | quote }}
+    {{- with dig "compatibility" "acknowledge" "coreVersion" "" .Values.AsMap }}
+    openeverest.io/compatibility-acknowledged: {{ . | quote }}
+    {{- end }}
 spec:
   displayName: {{ .Values.plugin.displayName | quote }}
   description: {{ .Values.plugin.description | quote }}
@@ -18,12 +23,18 @@ spec:
     bundlePath: {{ .Values.plugin.bundlePath | quote }}
     extensionPoints:
       {{- toYaml .Values.plugin.extensionPoints | nindent 6 }}
-  permissions:
-    - verb: read
-      resource: namespaces
-    - verb: read
-      resource: instances
-    - verb: read-connection
-      resource: instances
-    - verb: read
-      resource: backup-storages
+  access:
+    delegated:
+      # Core narrows the delegated user token it forwards to the backend to
+      # these permissions, within what the user may do: listing namespaces
+      # and instances, checking access to an instance, reading its
+      # connection details, and listing and reading backup storages.
+      permissions:
+        - verb: read
+          resource: namespaces
+        - verb: read
+          resource: instances
+        - verb: read-connection
+          resource: instances
+        - verb: read
+          resource: backup-storages

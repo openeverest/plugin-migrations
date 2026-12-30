@@ -13,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -128,11 +129,13 @@ func (m *MongoTargetUsers) Cleanup(
 }
 
 func (m *MongoTargetUsers) adminCredentials(ctx context.Context, target engine.TargetInstance) (string, string, error) {
-	secret, err := m.kube.CoreV1().Secrets(target.Namespace).Get(
-		ctx,
-		"everest-secrets-"+target.Name,
-		metav1.GetOptions{},
-	)
+	secrets := m.kube.CoreV1().Secrets(target.Namespace)
+	secret, err := secrets.Get(ctx, target.Name+"-credentials", metav1.GetOptions{})
+	// provider-percona-server-mongodb before 0.8.0 names it differently. Newer
+	// ones may leave that Secret behind, so it is only a fallback.
+	if apierrors.IsNotFound(err) {
+		secret, err = secrets.Get(ctx, "everest-secrets-"+target.Name, metav1.GetOptions{})
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("read MongoDB target user administration credentials: %w", err)
 	}

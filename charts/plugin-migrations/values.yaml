@@ -36,8 +36,26 @@ plugin:
       label: Migrations
       icon: "/icon.svg"
 
-# OpenEverest API URL. Empty auto-discovers the in-cluster "everest" Service.
-everestAPIURL: ""
+# Where OpenEverest core is (the extension contract's openeverest.* values,
+# mapped to OPENEVEREST_URL and OPENEVEREST_NAMESPACE). Plugin Hub sets both
+# when it installs the plugin. Left empty, the backend assumes OpenEverest runs
+# in this release's namespace, with its default Service. Install the plugin
+# into the namespace OpenEverest runs in (openeverest-system on fresh installs,
+# everest-system on installs migrated from v1), or set openeverest.namespace.
+#
+# Other keys may be added under openeverest later; the chart accepts them.
+openeverest:
+  # Base URL of OpenEverest's API server, scheme included. Empty:
+  # http://openeverest-server.<namespace>.svc:8080.
+  url: ""
+  # Namespace OpenEverest runs in. Empty: this release's namespace.
+  namespace: ""
+
+compatibility:
+  acknowledge:
+    # OpenEverest release to run this plugin on although it was not built for
+    # it. Plugin Hub sets it when you confirm installing an incompatible release.
+    coreVersion: ""
 
 # Namespace holding migration records (ConfigMaps) and their workers
 # (Deployment, Service, Secret). Empty uses the release namespace.

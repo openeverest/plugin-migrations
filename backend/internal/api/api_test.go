@@ -92,9 +92,13 @@ func TestTokenExtraction(t *testing.T) {
 	if service.lastToken != "user-jwt" {
 		t.Fatalf("bearer token = %q", service.lastToken)
 	}
-	serve(service, http.MethodGet, "/api/migrations", "", map[string]string{"X-Everest-User": "host-jwt", "Authorization": "Bearer user-jwt"})
-	if service.lastToken != "host-jwt" {
-		t.Fatalf("X-Everest-User must take precedence, got %q", service.lastToken)
+	serve(service, http.MethodGet, "/api/migrations", "", map[string]string{"OpenEverest-Delegated-Token": "delegated-jwt"})
+	if service.lastToken != "delegated-jwt" {
+		t.Fatalf("delegated token = %q", service.lastToken)
+	}
+	serve(service, http.MethodGet, "/api/migrations", "", map[string]string{"OpenEverest-Delegated-Token": "delegated-jwt", "Authorization": "Bearer user-jwt"})
+	if service.lastToken != "delegated-jwt" {
+		t.Fatalf("OpenEverest-Delegated-Token must take precedence, got %q", service.lastToken)
 	}
 }
 

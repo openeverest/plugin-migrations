@@ -59,7 +59,7 @@ native GTID replication (`mysql-replication`, `mariadb-replication`),
 ```mermaid
 flowchart LR
   UI[Plugin UI<br/>sidebar route] -->|api.fetch| Proxy[OpenEverest API<br/>plugin proxy]
-  Proxy -->|Bearer JWT| BE[plugin-migrations backend]
+  Proxy -->|OpenEverest-Delegated-Token| BE[plugin-migrations backend]
   BE -->|user JWT: instances, connection| EV[OpenEverest API]
   BE -->|ServiceAccount| K8S[(Kubernetes API<br/>workload namespace)]
   K8S --- CM[ConfigMap<br/>migration record]
@@ -86,7 +86,7 @@ Backend layers (Go, `backend/internal/...`):
 | `engine/mysqluri` | MySQL connection URIs shared by `mysqlreplication` and `tidbdm`: parsing, `tls`/`ssl-mode` normalization, the worker URI and CA files. | `engine` |
 | `migration` | Domain service: create/list/get/act/delete, authorization, endpoint and backup storage resolution, allowed actions, background reconciler. | `engine`, `Store`/`Workloads`/`Everest`/`Secrets` interfaces |
 | `kube` | ConfigMap-backed record store plus the worker objects (Secret/Deployment/Service, and a PVC for engines that ask for a volume) owned by the record; reads provider-owned credential Secrets and provisions the PCSM target identity. | Kubernetes, MongoDB driver, `migration` types |
-| `everest` | OpenEverest API client using the caller's JWT (instances, access check, connection details, backup storages). | HTTP |
+| `everest` | OpenEverest API client using the caller's delegated user token (instances, access check, connection details, backup storages), and where to find OpenEverest (`OPENEVEREST_URL`, `OPENEVEREST_NAMESPACE`, else the default Service in `POD_NAMESPACE`). | HTTP |
 | `api` | HTTP handlers, request decoding, error mapping. | `migration` |
 
 The frontend (`src/`) mirrors the backend. A frontend **engine registry**
@@ -287,7 +287,7 @@ it later (for GitOps) without changing the domain service.
       the request, in the target's namespace:
       `GET /v1/clusters/{c}/namespaces/{ns}/backup-storages/{name}` with the
       caller's JWT proves the caller can read it and returns its spec
-      (`backup.openeverest.io/v1alpha1`, OpenEverest 2.0.0-alpha.1+). Only
+      (`backup.openeverest.io/v1`, OpenEverest 2.0.0-rc.1+). Only
       storages of class `s3` (`spec.backupStorageClassRef.name`) with
       `AccessKey` authentication and a bucket are usable; the endpoint,
       region and addressing style come from `spec.parameters`, the bucket and
@@ -339,6 +339,13 @@ it later (for GitOps) without changing the domain service.
 
 ## 7. Security
 
+- The caller's JWT is the delegated user token OpenEverest's plugin proxy
+  forwards in `OpenEverest-Delegated-Token` (the proxy never forwards the
+  caller's own `Authorization` header or cookies). OpenEverest narrows it to
+  what the Plugin declares in `spec.access.delegated.permissions` (`read` on
+  `namespaces`, `instances` and `backup-storages`, `read-connection` on
+  `instances`), within what the user may do. An `Authorization: Bearer` token
+  is accepted only from a request that did not come through the proxy.
 - The plugin never stores the user JWT. It uses the JWT only during a request.
 - Endpoint credentials are copied once into the migration's Secret. They are
   never returned by the API or logged. External URIs are shown only as

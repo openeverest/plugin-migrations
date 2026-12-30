@@ -22,7 +22,7 @@ contract, and the HTTP API.
 ## How it works
 
 ```
-Browser ─▶ OpenEverest proxy ─▶ plugin backend ─▶ OpenEverest API (your JWT: instances, connection details)
+Browser ─▶ OpenEverest proxy ─▶ plugin backend ─▶ OpenEverest API (your delegated token: instances, connection details)
                                      │
                                      └─▶ Kubernetes (workload namespace)
                                            ConfigMap  mig-xxxx   ← migration record (no credentials)
@@ -139,15 +139,46 @@ The lifecycle, storage, API, and pages are shared and need no changes.
 
 ## Install
 
-The plugin needs **OpenEverest 2.0.0-alpha.1 or later** (it reads the
-`backup.openeverest.io/v1alpha1` BackupStorage shape introduced there).
+The plugin needs **OpenEverest 2.0.0-rc.1 or later** (its Plugin is an
+`extensions.openeverest.io/v1` resource, it reads `backup.openeverest.io/v1`
+BackupStorages, and it calls the API with the delegated token core forwards in
+`OpenEverest-Delegated-Token`).
+
+Install it into the namespace OpenEverest runs in: `openeverest-system` on
+fresh installs, `everest-system` on installs migrated from v1.
 
 ```bash
 helm install plugin-migrations oci://ghcr.io/openeverest/charts/plugin-migrations \
-  --version 0.1.0 -n everest-system
+  --version 0.2.0 -n openeverest-system
 ```
 
 Then open **Migrations** in the OpenEverest sidebar.
+
+### Finding OpenEverest
+
+The backend finds OpenEverest the way the
+[OpenEverest extension contract](https://github.com/openeverest/openeverest/blob/main/api/contract/ENVIRONMENT.md#extensions-finding-core)
+says every extension does:
+
+| Variable | Chart value | Holds | When unset |
+| --- | --- | --- | --- |
+| `OPENEVEREST_URL` | `openeverest.url` | Base URL of the OpenEverest API server, scheme included | `http://openeverest-server.<namespace>.svc:8080`, OpenEverest's default Service in its namespace |
+| `OPENEVEREST_NAMESPACE` | `openeverest.namespace` | Namespace OpenEverest runs in | The plugin's own namespace (`POD_NAMESPACE`, from the downward API) |
+
+Plugin Hub sets both values when it installs the plugin. Installed by hand into
+OpenEverest's namespace, the plugin needs neither. Installed anywhere else, set
+`openeverest.namespace`, and `openeverest.url` too when OpenEverest's Service
+has another name or port, or serves TLS. When the backend knows no namespace at
+all, it exits with an error naming both variables; when it cannot reach
+OpenEverest, the error says where it looked and what to set. It never reads the
+variables Kubernetes injects for other Services: the backend and every worker
+pod set `enableServiceLinks: false`. Workers never call OpenEverest.
+
+The backend calls OpenEverest with the delegated user token core's plugin proxy
+forwards (`OpenEverest-Delegated-Token`), so every call runs with the signed-in
+user's permissions, narrowed to what the Plugin declares in
+`spec.access.delegated.permissions`: `read` on `namespaces`, `instances` and
+`backup-storages`, and `read-connection` on `instances`.
 
 ### Configuration (`values.yaml`)
 
@@ -174,11 +205,13 @@ Then open **Migrations** in the OpenEverest sidebar.
 | `worker.imagePullSecrets` | Pull secrets for worker images | `[]` |
 | `worker.storageClassName` | Storage class of worker volumes (tidb-dm) | cluster default |
 | `reconcileInterval` | Status refresh / auto-start interval | `5s` |
-| `everestAPIURL` | OpenEverest API URL | auto-discovered |
+| `openeverest.url` | OpenEverest API URL (in-cluster), `OPENEVEREST_URL` | `http://openeverest-server.<namespace>.svc:8080` |
+| `openeverest.namespace` | Namespace OpenEverest runs in, `OPENEVEREST_NAMESPACE` | release namespace |
+| `compatibility.acknowledge.coreVersion` | OpenEverest release to run the plugin on although it isn't [compatible](https://openeverest.io/docs/next/extend/compatibility/) | `""` |
 
 ## Requirements and limitations (v0.1)
 
-- OpenEverest 2.0.0-alpha.1 or later.
+- OpenEverest 2.0.0-rc.1 or later.
 - External sources must be reachable from worker pods in the workload
   namespace.
 - Each target instance can have only one migration at a time, even a
@@ -388,6 +421,13 @@ make dev-up       # k3d + Tilt (OpenEverest core + this plugin)
 The backend embeds `backend/dist/main.js` (a placeholder in git; the Docker
 build copies the real bundle) and serves `GET /main.js`, `GET /icon.svg`,
 `GET /healthz` and `/api/...`.
+
+### Moving to a new OpenEverest release
+
+The chart is stamped with the OpenEverest release the plugin is built against:
+`openeverest.io/contract-version` in `Chart.yaml`, which the chart also writes on
+the `Plugin`. Update it together with `OPENEVEREST_VERSION` in `dev/.env.example`
+and `dev/Tiltfile`. For a patch release, keep the stamp of its minor release.
 
 ## License
 

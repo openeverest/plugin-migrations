@@ -17,7 +17,7 @@ import (
 	"github.com/openeverest/plugin-migrations/backend/internal/migration"
 )
 
-const testNamespace = "everest-system"
+const testNamespace = "openeverest-system"
 
 func testRecord() migration.Record {
 	return migration.Record{
@@ -135,6 +135,10 @@ func TestWorkloadsApply(t *testing.T) {
 	if pod.NodeSelector["pool"] != "migrations" || *pod.AutomountServiceAccountToken || !*pod.SecurityContext.RunAsNonRoot {
 		t.Fatalf("unexpected pod spec: %+v", pod)
 	}
+	// Workers never find anything through service-link variables.
+	if pod.EnableServiceLinks == nil || *pod.EnableServiceLinks {
+		t.Fatal("worker pods must set enableServiceLinks: false")
+	}
 	var sourceEnv *corev1.EnvVar
 	for i := range container.Env {
 		if container.Env[i].Name == "PCSM_SOURCE_URI" {
@@ -167,7 +171,7 @@ func TestWorkloadsApply(t *testing.T) {
 	if _, err := client.BatchV1().Jobs(testNamespace).Get(ctx, "mig-abc"+bootstrapSuffix, metav1.GetOptions{}); err == nil {
 		t.Fatal("no bootstrap Job may be created without a bootstrap command")
 	}
-	if got := workloads.BaseURL("mig-abc", 2242); got != "http://mig-abc.everest-system.svc:2242" {
+	if got := workloads.BaseURL("mig-abc", 2242); got != "http://mig-abc.openeverest-system.svc:2242" {
 		t.Fatalf("base URL = %q", got)
 	}
 }
@@ -260,6 +264,9 @@ func TestWorkloadsBootstrapGatesWorker(t *testing.T) {
 	}
 	if job.OwnerReferences[0].Name != "mig-abc" || job.Spec.Template.Spec.RestartPolicy != corev1.RestartPolicyNever {
 		t.Fatalf("bootstrap job = %+v", job.ObjectMeta)
+	}
+	if links := job.Spec.Template.Spec.EnableServiceLinks; links == nil || *links {
+		t.Fatal("bootstrap job pods must set enableServiceLinks: false")
 	}
 
 	replicas := func() int32 {

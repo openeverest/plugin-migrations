@@ -54,11 +54,19 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 
 type tokenHandler func(w http.ResponseWriter, r *http.Request, token string)
 
-// withToken prefers the host's X-Everest-User JWT and falls back to the
-// forwarded Authorization bearer token; both are accepted by OpenEverest.
+// DelegatedTokenHeader carries, on every request OpenEverest's plugin proxy
+// forwards for a signed-in user, the delegated user token it mints for that
+// request; the backend calls the OpenEverest API with it to act for the user.
+// The proxy drops any value the caller sent, and never forwards the caller's
+// own Authorization header.
+const DelegatedTokenHeader = "OpenEverest-Delegated-Token"
+
+// withToken prefers the delegated user token from OpenEverest's plugin proxy
+// and falls back to a bearer token, which only a request that did not come
+// through the proxy (such as one through a port-forward) carries.
 func (a *API) withToken(next tokenHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := strings.TrimSpace(r.Header.Get("X-Everest-User"))
+		token := strings.TrimSpace(r.Header.Get(DelegatedTokenHeader))
 		if token == "" {
 			scheme, value, found := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
 			if found && strings.EqualFold(scheme, "Bearer") {

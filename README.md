@@ -149,7 +149,7 @@ fresh installs, `everest-system` on installs migrated from v1.
 
 ```bash
 helm install plugin-migrations oci://ghcr.io/openeverest/charts/plugin-migrations \
-  --version 0.1.0 -n openeverest-system
+  --version 0.2.0 -n openeverest-system
 ```
 
 Then open **Migrations** in the OpenEverest sidebar.

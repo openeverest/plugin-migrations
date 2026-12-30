@@ -2,6 +2,11 @@ apiVersion: extensions.openeverest.io/v1
 kind: Plugin
 metadata:
   name: {{ .Release.Name }}
+  annotations:
+    openeverest.io/contract-version: {{ index .Chart.Annotations "openeverest.io/contract-version" | quote }}
+    {{- with dig "compatibility" "acknowledge" "coreVersion" "" .Values.AsMap }}
+    openeverest.io/compatibility-acknowledged: {{ . | quote }}
+    {{- end }}
 spec:
   displayName: {{ .Values.plugin.displayName | quote }}
   description: {{ .Values.plugin.description | quote }}

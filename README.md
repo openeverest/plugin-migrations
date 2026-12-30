@@ -207,6 +207,7 @@ user's permissions, narrowed to what the Plugin declares in
 | `reconcileInterval` | Status refresh / auto-start interval | `5s` |
 | `openeverest.url` | OpenEverest API URL (in-cluster), `OPENEVEREST_URL` | `http://openeverest-server.<namespace>.svc:8080` |
 | `openeverest.namespace` | Namespace OpenEverest runs in, `OPENEVEREST_NAMESPACE` | release namespace |
+| `compatibility.acknowledge.coreVersion` | OpenEverest release to run the plugin on although it isn't [compatible](https://openeverest.io/docs/next/extend/compatibility/) | `""` |
 
 ## Requirements and limitations (v0.1)
 
@@ -420,6 +421,13 @@ make dev-up       # k3d + Tilt (OpenEverest core + this plugin)
 The backend embeds `backend/dist/main.js` (a placeholder in git; the Docker
 build copies the real bundle) and serves `GET /main.js`, `GET /icon.svg`,
 `GET /healthz` and `/api/...`.
+
+### Moving to a new OpenEverest release
+
+The chart is stamped with the OpenEverest release the plugin is built against:
+`openeverest.io/contract-version` in `Chart.yaml`, which the chart also writes on
+the `Plugin`. Update it together with `OPENEVEREST_VERSION` in `dev/.env.example`
+and `dev/Tiltfile`. For a patch release, keep the stamp of its minor release.
 
 ## License
 

@@ -43,7 +43,7 @@ openeverest_version = os.getenv('OPENEVEREST_VERSION', '')
 
 # Helm repository that hosts the OpenEverest core chart.
 openeverest_helm_repo = os.getenv(
-    'OPENEVEREST_HELM_REPO', 'https://openeverest.github.io/helm-charts/')
+    'OPENEVEREST_HELM_REPO', 'https://openeverest.io/openeverest')
 
 # Namespaces.
 openeverest_namespace = os.getenv('OPENEVEREST_NAMESPACE', 'openeverest-system')
@@ -104,14 +104,6 @@ if install_openeverest:
         '--create-namespace',
         '--set', 'server.initialAdminPassword={0}'.format(ui_admin_password),
         '--set', 'telemetry=false',
-        '--set', 'upgrade.preflightChecks=false',
-        # Keep the dev install lean: skip kube-state-metrics and default
-        # monitoring resources, but keep the victoria-metrics-operator subchart
-        # enabled (its CRDs are watched unconditionally at startup) by scaling
-        # its Deployment to 0 rather than disabling it.
-        '--set', 'kube-state-metrics.enabled=false',
-        '--set', 'monitoring.replicaCount=0',
-        '--set', 'createMonitoringResources=false',
     ]
     if openeverest_version:
         core_flags = core_flags + ['--version', openeverest_version]

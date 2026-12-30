@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/engine"
@@ -42,7 +43,7 @@ func (s *fakeMongoTargetSession) Close(context.Context) {
 func newMongoTargetUsers(t *testing.T) (*MongoTargetUsers, *fakeMongoTargetSession) {
 	t.Helper()
 	client := fake.NewSimpleClientset(&corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "everest-secrets-target", Namespace: "shop"},
+		ObjectMeta: metav1.ObjectMeta{Name: "target-credentials", Namespace: "shop"},
 		Data: map[string][]byte{
 			mongoUserAdminUserKey: []byte("userAdmin"),
 			mongoUserAdminPassKey: []byte("secret"),
@@ -185,7 +186,7 @@ func TestMongoTargetUsersReportsFailedRollback(t *testing.T) {
 
 func TestMongoTargetUsersSurfacesMissingAdminCredentials(t *testing.T) {
 	manager := NewMongoTargetUsers(fake.NewSimpleClientset(&corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "everest-secrets-target", Namespace: "shop"},
+		ObjectMeta: metav1.ObjectMeta{Name: "target-credentials", Namespace: "shop"},
 	}))
 	manager.dial = func(context.Context, engine.Connection, string, string) (mongoTargetSession, error) {
 		return nil, errors.New("must not dial")
@@ -198,5 +199,34 @@ func TestMongoTargetUsersSurfacesMissingAdminCredentials(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected missing credentials")
+	}
+}
+
+func TestMongoTargetAdminCredentialsSecret(t *testing.T) {
+	secret := func(name, username string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "shop"},
+			Data: map[string][]byte{
+				mongoUserAdminUserKey: []byte(username),
+				mongoUserAdminPassKey: []byte("secret"),
+			},
+		}
+	}
+	current, legacy := secret("target-credentials", "current"), secret("everest-secrets-target", "legacy")
+	for name, tc := range map[string]struct {
+		secrets []runtime.Object
+		want    string
+	}{
+		"only the legacy Secret":         {[]runtime.Object{legacy}, "legacy"},
+		"an upgraded cluster keeps both": {[]runtime.Object{legacy, current}, "current"},
+		"only the current Secret":        {[]runtime.Object{current}, "current"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager := NewMongoTargetUsers(fake.NewSimpleClientset(tc.secrets...))
+			username, _, err := manager.adminCredentials(context.Background(), engine.TargetInstance{Namespace: "shop", Name: "target"})
+			if err != nil || username != tc.want {
+				t.Fatalf("admin username = %q, err=%v, want %q", username, err, tc.want)
+			}
+		})
 	}
 }

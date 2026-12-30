@@ -101,7 +101,7 @@ func TestListInstances(t *testing.T) {
 	client := fakeEverest(t, map[string]func(http.ResponseWriter){
 		"/v1/clusters/main/namespaces":                     respond(200, `["shop","analytics","shop"]`),
 		"/v1/clusters/main/namespaces/shop/instances":      respond(200, `{"items":[{"metadata":{"name":"orders"},"spec":{"providerRef":{"name":"percona-server-mongodb"}}},{"metadata":{"name":"broken"},"spec":{}}]}`),
-		"/v1/clusters/main/namespaces/analytics/instances": respond(200, `{"items":[{"metadata":{"name":"events"},"spec":{"providerRef":{"name":"provider-percona-postgresql"}}}]}`),
+		"/v1/clusters/main/namespaces/analytics/instances": respond(200, `{"items":[{"metadata":{"name":"events"},"spec":{"providerRef":{"name":"percona-postgresql"}}}]}`),
 	})
 	instances, err := client.ListInstances(context.Background(), "jwt", "main")
 	if err != nil {

@@ -503,9 +503,11 @@ engines that use a backup storage include `"backupStorage": { "namespace",
 | `excludeTables` | `string[]` (`schema.table`) | `[]` | |
 | `recreateDatabase` | `bool` | `false` | Drop and recreate the target database if it exists. Otherwise an existing database fails the migration. |
 
-Only `provider-percona-postgresql` targets are offered, because `CREATE
-SUBSCRIPTION` needs the superuser that its connection details provide. The
-source and target must be different servers.
+Only `percona-postgresql` targets are offered (`provider-percona-postgresql`
+until GA, the name the provider registered before
+openeverest/openeverest#4189), because `CREATE SUBSCRIPTION` needs the
+superuser that its connection details provide. The source and target must be
+different servers.
 
 ### MySQL engine options (`engine: "mysql-replication"`)
 

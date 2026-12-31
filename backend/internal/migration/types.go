@@ -4,6 +4,7 @@
 package migration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"time"
@@ -56,10 +57,17 @@ type Record struct {
 	CreatedAt          time.Time       `json:"createdAt"`
 	StartedAt          *time.Time      `json:"startedAt,omitempty"`
 	CutoverRequestedAt *time.Time      `json:"cutoverRequestedAt,omitempty"`
+	Completion         *Completion     `json:"completion,omitempty"`
 	// BackupStorage is the staging storage of engines that require one.
 	BackupStorage *BackupStorageRef `json:"backupStorage,omitempty"`
+	// UID identifies the record that owns its Kubernetes worker objects.
+	UID string `json:"-"`
 	// ResourceVersion enables optimistic concurrency; it is not serialized.
 	ResourceVersion string `json:"-"`
+	// RetiredAt records when the reconciler confirmed worker cleanup.
+	// ListForReconcile skips records with the retired-at label even when a
+	// malformed timestamp leaves this field zero.
+	RetiredAt time.Time `json:"-"`
 }
 
 // BackupStorageRef names an OpenEverest BackupStorage. It lives in the
@@ -75,6 +83,7 @@ type Store interface {
 	Create(ctx context.Context, record Record) (Record, error)
 	Get(ctx context.Context, id string) (Record, error)
 	List(ctx context.Context) ([]Record, error)
+	ListForReconcile(ctx context.Context) ([]Record, error)
 	Update(ctx context.Context, record Record) (Record, error)
 	Delete(ctx context.Context, id string) error
 }
@@ -84,10 +93,12 @@ type Workloads interface {
 	Apply(ctx context.Context, record Record, worker engine.WorkerSpec) error
 	// Sync advances the worker rollout (bootstrap, then worker) and reports it.
 	Sync(ctx context.Context, id string) (WorkerState, error)
+	// Retire reports true only after the worker, Secret and Service are gone.
+	Retire(ctx context.Context, record Record) (retired bool, err error)
 	BaseURL(id string, port int32) string
-	// TargetHasWorkers reports pods still running against the target, including
-	// those of deleted migrations that are shutting down.
-	TargetHasWorkers(ctx context.Context, target everest.InstanceRef) (bool, error)
+	// TargetHasWorkloads checks for Pods and controllers that can still run
+	// against the target, including those of deleted migrations.
+	TargetHasWorkloads(ctx context.Context, target everest.InstanceRef) (bool, error)
 }
 
 // WorkerState describes the worker's rollout, independent of migration progress.
@@ -148,21 +159,24 @@ type EndpointView struct {
 
 // View is the API representation of a migration (docs/architecture.md §8).
 type View struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	Engine         string            `json:"engine"`
-	Source         EndpointView      `json:"source"`
-	Target         EndpointView      `json:"target"`
-	Options        json.RawMessage   `json:"options"`
-	BackupStorage  *BackupStorageRef `json:"backupStorage,omitempty"`
-	CreatedAt      time.Time         `json:"createdAt"`
-	StartedAt      *time.Time        `json:"startedAt,omitempty"`
-	Phase          engine.Phase      `json:"phase"`
-	Message        string            `json:"message"`
-	Error          string            `json:"error"`
-	Progress       engine.Progress   `json:"progress"`
-	ObservedAt     *time.Time        `json:"observedAt,omitempty"`
-	AllowedActions []Action          `json:"allowedActions"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Engine          string            `json:"engine"`
+	Source          EndpointView      `json:"source"`
+	Target          EndpointView      `json:"target"`
+	Options         json.RawMessage   `json:"options"`
+	BackupStorage   *BackupStorageRef `json:"backupStorage,omitempty"`
+	CreatedAt       time.Time         `json:"createdAt"`
+	StartedAt       *time.Time        `json:"startedAt,omitempty"`
+	CompletedAt     *time.Time        `json:"completedAt,omitempty"`
+	Phase           engine.Phase      `json:"phase"`
+	Message         string            `json:"message"`
+	Error           string            `json:"error"`
+	Warnings        []engine.Warning  `json:"warnings"`
+	OmittedWarnings int               `json:"omittedWarnings,omitempty"`
+	Progress        engine.Progress   `json:"progress"`
+	ObservedAt      *time.Time        `json:"observedAt,omitempty"`
+	AllowedActions  []Action          `json:"allowedActions"`
 }
 
 func endpointView(endpoint Endpoint) EndpointView {
@@ -174,8 +188,9 @@ func endpointView(endpoint Endpoint) EndpointView {
 
 // observation is a worker status captured at a point in time.
 type observation struct {
-	status engine.Status
-	at     time.Time
+	status          engine.Status
+	at              time.Time
+	omittedWarnings int
 	// workerReady is false when no worker can act, so only delete is allowed.
 	workerReady bool
 	// canPause comes from the engine: some cannot continue a stopped run.
@@ -188,11 +203,26 @@ func newView(record Record, observed observation) View {
 		Source: endpointView(record.Source), Target: endpointView(record.Target),
 		Options: record.Options, BackupStorage: record.BackupStorage, CreatedAt: record.CreatedAt, StartedAt: record.StartedAt,
 		Phase: observed.status.Phase, Message: observed.status.Message, Error: observed.status.Error,
-		Progress: observed.status.Progress, AllowedActions: allowedActions(observed),
+		Warnings:        make([]engine.Warning, len(observed.status.Warnings)),
+		OmittedWarnings: observed.omittedWarnings,
+		Progress:        observed.status.Progress, AllowedActions: allowedActions(observed),
+	}
+	// Edits to a returned view must not change cached observations.
+	for i, warning := range observed.status.Warnings {
+		warning.Details = bytes.Clone(warning.Details)
+		view.Warnings[i] = warning
+	}
+	if last := view.Progress.LastReplicatedAt; last != nil {
+		at := *last
+		view.Progress.LastReplicatedAt = &at
 	}
 	if !observed.at.IsZero() {
 		at := observed.at
 		view.ObservedAt = &at
+	}
+	if record.Completion != nil && record.Completion.validate() == nil {
+		at := record.Completion.CompletedAt
+		view.CompletedAt = &at
 	}
 	return view
 }

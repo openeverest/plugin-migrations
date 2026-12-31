@@ -18,6 +18,15 @@ export const Messages = {
     failed: 'The migration failed. Fix the cause and resume, or delete the migration.',
     unknown: 'The worker cannot be reached, so the current state is unknown. It will be checked again shortly.',
   },
+  warnings: {
+    omitted: (count: number) =>
+      `The migration record reached its storage limit. Details for ${count} ${count === 1 ? 'warning' : 'warnings'} were omitted.`,
+    copy: 'Copy warning',
+    copied: 'Copied to clipboard',
+    copyFailed: 'Could not copy. Select the text and copy it manually.',
+    indexKeys: (keys: string) => `Index keys: ${keys}`,
+    unsuccessfulIndex: 'This index could not be finalized.',
+  },
   actions: {
     pause: 'Pause',
     resume: 'Resume',
@@ -32,6 +41,7 @@ export const Messages = {
     lag: 'Replication lag',
     eventsApplied: 'Events applied',
     lastReplicatedAt: 'Last replicated',
+    completedAt: 'Completion recorded',
     readyForCutover: 'Ready for cutover',
     notApplicable: '—',
   },

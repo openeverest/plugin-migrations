@@ -19,6 +19,7 @@ const CONTRACT_MIGRATION = {
   phase: 'full-load',
   message: 'Initial Sync: Cloning Data',
   error: '',
+  warnings: [],
   progress: {
     bytesTotal: 1073741824,
     bytesCopied: 268435456,
@@ -37,6 +38,29 @@ describe('migrations API', () => {
     initHostApi(fetchMock);
   });
 
+  it('preserves saved completion timestamps in detail and list responses', async () => {
+    const completedAt = '2026-12-10T12:05:00Z';
+    const completed = { ...CONTRACT_MIGRATION, phase: 'completed', completedAt };
+    fetchMock.mockResolvedValueOnce(jsonResponse(completed));
+    expect((await getMigration(completed.id)).completedAt).toBe(completedAt);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ migrations: [completed] }));
+    expect((await listMigrations())[0].completedAt).toBe(completedAt);
+  });
+
+  it('preserves completed migration warnings in both detail and list responses', async () => {
+    const warnings = [{
+      code: 'unsuccessfulIndex',
+      message: 'Cannot convert the index to unique.',
+      details: { namespace: 'shop.orders', indexName: 'x_unique_idx', type: 'failed', keys: { x: 1 } },
+    }];
+    const completed = { ...CONTRACT_MIGRATION, phase: 'completed', warnings, omittedWarnings: 12 };
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(completed));
+    expect(await getMigration(completed.id)).toMatchObject({ warnings, omittedWarnings: 12 });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ migrations: [completed] }));
+    expect((await listMigrations())[0]).toMatchObject({ warnings, omittedWarnings: 12 });
+  });
+
   it('parses the contract Migration shape', async () => {
     fetchMock.mockResolvedValue(jsonResponse(CONTRACT_MIGRATION));
     const migration = await getMigration('mig-7f3k2p9q');
@@ -50,10 +74,12 @@ describe('migrations API', () => {
       allowedActions: ['delete'],
     });
     expect(migration.progress.lastReplicatedAt).toBeUndefined();
+    expect(migration.completedAt).toBeUndefined();
+    expect(migration.warnings).toEqual([]);
   });
 
   it('tolerates omitted optional fields and unknown phases/actions', async () => {
-    const { startedAt: _s, observedAt: _o, progress: _p, ...minimal } = CONTRACT_MIGRATION;
+    const { startedAt: _s, observedAt: _o, progress: _p, warnings: _w, ...minimal } = CONTRACT_MIGRATION;
     fetchMock.mockResolvedValue(
       jsonResponse({ migrations: [{ ...minimal, phase: 'rebalancing', allowedActions: ['delete', 'explode'] }] }),
     );
@@ -68,6 +94,7 @@ describe('migrations API', () => {
       readyForCutover: false,
     });
     expect(migration.startedAt).toBeUndefined();
+    expect(migration.warnings).toEqual([]);
   });
 
   it('drops malformed list items and rejects a malformed list', async () => {

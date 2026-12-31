@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,35 @@ type memoryStore struct {
 
 func newMemoryStore() *memoryStore { return &memoryStore{records: map[string]Record{}} }
 
+func cloneRecord(record Record) Record {
+	record.Options = slices.Clone(record.Options)
+	if record.StartedAt != nil {
+		at := *record.StartedAt
+		record.StartedAt = &at
+	}
+	if record.CutoverRequestedAt != nil {
+		at := *record.CutoverRequestedAt
+		record.CutoverRequestedAt = &at
+	}
+	if record.BackupStorage != nil {
+		storage := *record.BackupStorage
+		record.BackupStorage = &storage
+	}
+	if record.Completion != nil {
+		completion := *record.Completion
+		if completion.Progress.LastReplicatedAt != nil {
+			at := *completion.Progress.LastReplicatedAt
+			completion.Progress.LastReplicatedAt = &at
+		}
+		completion.Warnings = slices.Clone(completion.Warnings)
+		for i := range completion.Warnings {
+			completion.Warnings[i].Details = slices.Clone(completion.Warnings[i].Details)
+		}
+		record.Completion = &completion
+	}
+	return record
+}
+
 func (m *memoryStore) Create(_ context.Context, record Record) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -32,9 +62,12 @@ func (m *memoryStore) Create(_ context.Context, record Record) (Record, error) {
 		return Record{}, newError(KindConflict, "exists")
 	}
 	m.version++
+	if record.UID == "" {
+		record.UID = fmt.Sprintf("uid-%d", m.version)
+	}
 	record.ResourceVersion = fmt.Sprint(m.version)
-	m.records[record.ID] = record
-	return record, nil
+	m.records[record.ID] = cloneRecord(record)
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) Get(_ context.Context, id string) (Record, error) {
@@ -44,7 +77,7 @@ func (m *memoryStore) Get(_ context.Context, id string) (Record, error) {
 	if !ok {
 		return Record{}, newError(KindNotFound, "migration not found")
 	}
-	return record, nil
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) List(context.Context) ([]Record, error) {
@@ -52,21 +85,30 @@ func (m *memoryStore) List(context.Context) ([]Record, error) {
 	defer m.mu.Unlock()
 	records := make([]Record, 0, len(m.records))
 	for _, record := range m.records {
-		records = append(records, record)
+		records = append(records, cloneRecord(record))
 	}
 	return records, nil
+}
+
+func (m *memoryStore) ListForReconcile(ctx context.Context) ([]Record, error) {
+	records, err := m.List(ctx)
+	return slices.DeleteFunc(records, func(r Record) bool { return !r.RetiredAt.IsZero() }), err
 }
 
 func (m *memoryStore) Update(_ context.Context, record Record) (Record, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.records[record.ID].ResourceVersion != record.ResourceVersion {
+	current, exists := m.records[record.ID]
+	if !exists {
+		return Record{}, newError(KindNotFound, "migration not found")
+	}
+	if current.ResourceVersion != record.ResourceVersion {
 		return Record{}, newError(KindConflict, "stale")
 	}
 	m.version++
 	record.ResourceVersion = fmt.Sprint(m.version)
-	m.records[record.ID] = record
-	return record, nil
+	m.records[record.ID] = cloneRecord(record)
+	return cloneRecord(record), nil
 }
 
 func (m *memoryStore) Delete(_ context.Context, id string) error {
@@ -81,6 +123,8 @@ type fakeWorkloads struct {
 	state      WorkerState
 	applyErr   error
 	targetBusy bool
+	syncCalls  atomic.Int32
+	retire     func(context.Context, Record) (bool, error)
 }
 
 func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.WorkerSpec) error {
@@ -90,15 +134,25 @@ func (f *fakeWorkloads) Apply(_ context.Context, record Record, worker engine.Wo
 	f.applied[record.ID] = worker
 	return nil
 }
-func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) { return f.state, nil }
+func (f *fakeWorkloads) Sync(context.Context, string) (WorkerState, error) {
+	f.syncCalls.Add(1)
+	return f.state, nil
+}
+func (f *fakeWorkloads) Retire(ctx context.Context, record Record) (bool, error) {
+	if f.retire == nil {
+		return true, nil
+	}
+	return f.retire(ctx, record)
+}
 func (f *fakeWorkloads) BaseURL(id string, port int32) string {
 	return fmt.Sprintf("http://%s:%d", id, port)
 }
-func (f *fakeWorkloads) TargetHasWorkers(context.Context, everest.InstanceRef) (bool, error) {
+func (f *fakeWorkloads) TargetHasWorkloads(context.Context, everest.InstanceRef) (bool, error) {
 	return f.targetBusy, nil
 }
 
 type fakeEverest struct {
+	mu          sync.Mutex
 	connections map[string]everest.ConnectionDetails
 	// denied instances fail both access checks and connection reads.
 	denied   map[string]error
@@ -107,6 +161,8 @@ type fakeEverest struct {
 }
 
 func (f *fakeEverest) GetBackupStorage(_ context.Context, _ string, ref everest.BackupStorageRef) (everest.BackupStorageSpec, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "storage:"+ref.Namespace+"/"+ref.Name)
 	if err := f.denied["storage:"+ref.Namespace+"/"+ref.Name]; err != nil {
 		return everest.BackupStorageSpec{}, err
@@ -135,6 +191,8 @@ func (f *fakeSecrets) ReadSecret(_ context.Context, namespace, name string) (map
 func refKey(ref everest.InstanceRef) string { return ref.Namespace + "/" + ref.Name }
 
 func (f *fakeEverest) GetConnection(_ context.Context, token string, ref everest.InstanceRef) (everest.ConnectionDetails, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "connection:"+refKey(ref))
 	if token == "" {
 		return everest.ConnectionDetails{}, everest.ErrUnauthorized
@@ -150,6 +208,8 @@ func (f *fakeEverest) GetConnection(_ context.Context, token string, ref everest
 }
 
 func (f *fakeEverest) CheckAccess(_ context.Context, _ string, ref everest.InstanceRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, "access:"+refKey(ref))
 	if err := f.denied[refKey(ref)]; err != nil {
 		return err
@@ -161,10 +221,11 @@ func (f *fakeEverest) CheckAccess(_ context.Context, _ string, ref everest.Insta
 }
 
 type fakeController struct {
-	mu      sync.Mutex
-	status  engine.Status
-	err     error
-	actions []string
+	mu          sync.Mutex
+	status      engine.Status
+	err         error
+	actions     []string
+	statusCalls int
 }
 
 func (c *fakeController) record(action string) error {
@@ -179,6 +240,7 @@ func (c *fakeController) Start(_ context.Context, options json.RawMessage) error
 func (c *fakeController) Status(context.Context) (engine.Status, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.statusCalls++
 	return c.status, nil
 }
 func (c *fakeController) Pause(context.Context) error   { return c.record("pause") }
@@ -199,7 +261,7 @@ func (c *teardownController) Teardown(context.Context) error {
 
 type fakeEngine struct {
 	id           string
-	controller   *fakeController
+	controller   engine.Controller
 	prepareErr   error
 	prepareErrAt int
 	prepareCalls int
@@ -214,6 +276,7 @@ type fakeEngine struct {
 	cleanupErr     error
 	provisionCalls int
 	cleanupCalls   int
+	cleanedID      string
 	cleanedConn    engine.Connection
 }
 
@@ -271,11 +334,12 @@ func (e *fakeEngine) ProvisionTargetConnection(
 
 func (e *fakeEngine) CleanupTargetConnection(
 	_ context.Context,
-	_ string,
+	migrationID string,
 	_ engine.TargetInstance,
 	connection engine.Connection,
 ) error {
 	e.cleanupCalls++
+	e.cleanedID = migrationID
 	e.cleanedConn = connection
 	return e.cleanupErr
 }
@@ -291,9 +355,13 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
+	return newHarnessForEngine(t, "fake")
+}
+
+func newHarnessForEngine(t *testing.T, engineID string) *harness {
 	t.Helper()
 	controller := &fakeController{status: engine.Status{Phase: engine.PhaseStarting, Idle: true}}
-	fake := &fakeEngine{controller: controller, scopedTarget: true}
+	fake := &fakeEngine{id: engineID, controller: controller, scopedTarget: true}
 	registry, err := engine.NewRegistry(engine.Registration{Engine: fake, Runner: engine.RunnerConfig{Image: "img:1", ImagePullPolicy: "IfNotPresent"}})
 	if err != nil {
 		t.Fatal(err)

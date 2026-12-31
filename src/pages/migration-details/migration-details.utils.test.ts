@@ -23,6 +23,7 @@ function migration(phase: MigrationPhase, overrides: Partial<Migration> = {}): M
     phase,
     message: '',
     error: '',
+    warnings: [],
     progress: IDLE_PROGRESS,
     allowedActions: [],
     ...overrides,

@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/openeverest/plugin-migrations/backend/internal/migration"
@@ -20,6 +20,8 @@ import (
 
 const (
 	recordKey = "migration.json"
+	// Kubernetes limits ConfigMap data to 1 MiB.
+	maxRecordBytes = 1 << 20
 
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	managedByValue = "plugin-migrations"
@@ -27,6 +29,11 @@ const (
 	labelEngine    = "migrations.openeverest.io/engine"
 	labelComponent = "app.kubernetes.io/component"
 	labelTarget    = "migrations.openeverest.io/target"
+	labelRetiredAt = "migrations.openeverest.io/retired-at"
+	recordSelector = labelManagedBy + "=" + managedByValue + "," + labelComponent + "=migration-record"
+
+	// Kubernetes label values cannot contain colons. Use basic ISO 8601 in UTC.
+	retiredAtFormat = "20060102T150405Z"
 )
 
 // Store keeps migration records in ConfigMaps of one namespace.
@@ -40,18 +47,48 @@ func NewStore(client kubernetes.Interface, namespace string) *Store {
 }
 
 func recordLabels(record migration.Record) map[string]string {
-	return map[string]string{
+	values := map[string]string{
 		labelManagedBy: managedByValue,
 		labelID:        record.ID,
 		labelEngine:    record.Engine,
 		labelComponent: "migration-record",
 	}
+	if !record.RetiredAt.IsZero() {
+		values[labelRetiredAt] = record.RetiredAt.UTC().Format(retiredAtFormat)
+	}
+
+	return values
 }
 
 func (s *Store) toConfigMap(record migration.Record) (*corev1.ConfigMap, error) {
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		return nil, fmt.Errorf("encode migration record: %w", err)
+	}
+	if len(encoded) > maxRecordBytes && record.Completion != nil {
+		// A PCSM report that fits the worker response limit can grow past the
+		// ConfigMap limit once wrapped in warnings. Keep whole entries in order
+		// and leave room for the omitted count and later lifecycle timestamps.
+		completion := *record.Completion
+		remaining := len(encoded)
+		for remaining > maxRecordBytes-1024 && len(completion.Warnings) > 0 {
+			last := len(completion.Warnings) - 1
+			entry, err := json.Marshal(completion.Warnings[last])
+			if err != nil {
+				return nil, fmt.Errorf("encode migration warning: %w", err)
+			}
+			remaining -= len(entry)
+			completion.Warnings = completion.Warnings[:last]
+			completion.OmittedWarnings++
+		}
+		record.Completion = &completion
+		encoded, err = json.Marshal(record)
+		if err != nil {
+			return nil, fmt.Errorf("encode bounded migration record: %w", err)
+		}
+	}
+	if len(encoded) > maxRecordBytes {
+		return nil, fmt.Errorf("migration record exceeds the ConfigMap data limit of %d bytes", maxRecordBytes)
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -70,7 +107,11 @@ func fromConfigMap(configMap *corev1.ConfigMap) (migration.Record, error) {
 	if record.ID != configMap.Name {
 		return migration.Record{}, fmt.Errorf("migration record %s has mismatched id", configMap.Name)
 	}
+	record.UID = string(configMap.UID)
 	record.ResourceVersion = configMap.ResourceVersion
+	if at, ok := configMap.Labels[labelRetiredAt]; ok {
+		record.RetiredAt, _ = time.Parse(retiredAtFormat, at)
+	}
 	return record, nil
 }
 
@@ -109,7 +150,15 @@ func (s *Store) Get(ctx context.Context, id string) (migration.Record, error) {
 }
 
 func (s *Store) List(ctx context.Context) ([]migration.Record, error) {
-	selector := labels.Set{labelManagedBy: managedByValue, labelComponent: "migration-record"}.String()
+	return s.list(ctx, recordSelector)
+}
+
+// ListForReconcile includes legacy records until cleanup is confirmed.
+func (s *Store) ListForReconcile(ctx context.Context) ([]migration.Record, error) {
+	return s.list(ctx, recordSelector+",!"+labelRetiredAt)
+}
+
+func (s *Store) list(ctx context.Context, selector string) ([]migration.Record, error) {
 	list, err := s.client.CoreV1().ConfigMaps(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
 	if err != nil {
 		return nil, err

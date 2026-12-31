@@ -303,10 +303,18 @@ type Status struct {
 	Message  string
 	Error    string
 	Progress Progress
+	Warnings []Warning
 	// Idle is true when the worker is up but no migration was started yet.
 	Idle bool
 	// InitialSyncCompleted lets the lifecycle allow cutover from a paused state.
 	InitialSyncCompleted bool
+}
+
+// Warning reports a problem that the engine did not treat as a migration failure.
+type Warning struct {
+	Code    string          `json:"code"`
+	Message string          `json:"message"`
+	Details json.RawMessage `json:"details,omitempty"`
 }
 
 // Progress uses zero values for metrics the engine cannot report.

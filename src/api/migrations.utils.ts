@@ -1,6 +1,6 @@
 import { isRecord, readBoolean, readNumber, readRecord, readString } from '../utils/guards.utils';
 import { isMigrationAction, isMigrationPhase } from './migrations.constants';
-import type { EndpointRef, Migration, MigrationAction, MigrationProgress } from './migrations.types';
+import type { EndpointRef, Migration, MigrationAction, MigrationProgress, MigrationWarning } from './migrations.types';
 
 export function parseEndpointRef(value: unknown): EndpointRef | undefined {
   if (!isRecord(value)) return undefined;
@@ -17,6 +17,20 @@ export function parseEndpointRef(value: unknown): EndpointRef | undefined {
     return provider ? { type, k8sCluster, namespace, name, provider } : { type, k8sCluster, namespace, name };
   }
   return undefined;
+}
+
+function parseWarnings(value: unknown): MigrationWarning[] {
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const code = readString(item, 'code');
+    const message = readString(item, 'message');
+    if (!code || message === undefined) return [];
+
+    const details = readRecord(item, 'details');
+    return [{ code, message, ...(details ? { details } : {}) }];
+  });
 }
 
 function parseProgress(value: Record<string, unknown> | undefined): MigrationProgress {
@@ -47,7 +61,9 @@ export function parseMigration(value: unknown): Migration | undefined {
   const target = parseEndpointRef(value.target);
   if (!id || !name || !engine || createdAt === undefined || !source || !target) return undefined;
   const startedAt = readString(value, 'startedAt');
+  const completedAt = readString(value, 'completedAt');
   const observedAt = readString(value, 'observedAt');
+  const omittedWarnings = readNumber(value, 'omittedWarnings') ?? 0;
   const storage = readRecord(value, 'backupStorage');
   const storageName = storage && readString(storage, 'name');
   const backupStorage =
@@ -62,10 +78,13 @@ export function parseMigration(value: unknown): Migration | undefined {
     ...(backupStorage ? { backupStorage } : {}),
     createdAt,
     ...(startedAt ? { startedAt } : {}),
+    ...(completedAt ? { completedAt } : {}),
     // A phase newer than this UI is shown as unknown rather than dropping the migration.
     phase: isMigrationPhase(value.phase) ? value.phase : 'unknown',
     message: readString(value, 'message') ?? '',
     error: readString(value, 'error') ?? '',
+    warnings: parseWarnings(value.warnings),
+    ...(Number.isSafeInteger(omittedWarnings) && omittedWarnings > 0 ? { omittedWarnings } : {}),
     progress: parseProgress(readRecord(value, 'progress')),
     ...(observedAt ? { observedAt } : {}),
     allowedActions: parseAllowedActions(value.allowedActions),
